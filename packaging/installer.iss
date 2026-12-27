@@ -26,7 +26,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=lowest
-CloseApplications=yes
+CloseApplications=no
 RestartApplications=no
 
 [Languages]
@@ -46,29 +46,29 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [Code]
-function GetUninstallString(): String;
+function GetUninstallExe(): String;
 var
   RegPath: String;
   UninstStr: String;
 begin
   RegPath := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppId}_is1';
   UninstStr := '';
-  if not RegQueryStringValue(HKCU, RegPath, 'QuietUninstallString', UninstStr) then
-    if not RegQueryStringValue(HKCU, RegPath, 'UninstallString', UninstStr) then
-      if not RegQueryStringValue(HKLM, RegPath, 'QuietUninstallString', UninstStr) then
-        RegQueryStringValue(HKLM, RegPath, 'UninstallString', UninstStr);
-  Result := UninstStr;
+  if not RegQueryStringValue(HKCU, RegPath, 'UninstallString', UninstStr) then
+    RegQueryStringValue(HKLM, RegPath, 'UninstallString', UninstStr);
+  Result := RemoveQuotes(Trim(UninstStr));
 end;
 
 function InitializeSetup(): Boolean;
 var
-  UninstStr: String;
+  UninstExe: String;
   ResultCode: Integer;
 begin
   Result := True;
-  UninstStr := RemoveQuotes(GetUninstallString());
-  if UninstStr <> '' then
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyAppExeName} /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  UninstExe := GetUninstallExe();
+  if (UninstExe <> '') and FileExists(UninstExe) then
   begin
-    Exec(UninstStr, '/VERYSILENT /NORESTART /SUPPRESSMSGBOXES', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec(UninstExe, '/VERYSILENT /NORESTART /SUPPRESSMSGBOXES', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyAppExeName} /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
 end;

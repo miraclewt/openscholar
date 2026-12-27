@@ -86,6 +86,7 @@ def launch_desktop() -> None:
             pass
     finally:
         server.should_exit = True
+        os._exit(0)
 
 
 if __name__ == "__main__":
