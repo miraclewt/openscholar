@@ -27,8 +27,11 @@ Write-Host "    Created: $ExePath ($((Get-Item $ExePath).Length) bytes)"
 Write-Host "==> 3. Checking for Inno Setup (ISCC.exe) to build Setup installer..."
 $Iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
 $IsccPath = if ($Iscc) { $Iscc.Source } else {
-    @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") |
-        Where-Object { Test-Path $_ } | Select-Object -First 1
+    @(
+        (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
+        "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+        "C:\Program Files\Inno Setup 6\ISCC.exe"
+    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 }
 
 if ($IsccPath) {

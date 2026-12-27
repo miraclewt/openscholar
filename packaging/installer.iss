@@ -18,6 +18,7 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 LicenseFile=..\LICENSE
+SetupIconFile=..\packaging\app_icon.ico
 OutputDir=..\dist
 OutputBaseFilename=OpenScholarStudio-Setup-{#MyAppVersion}
 Compression=lzma2
