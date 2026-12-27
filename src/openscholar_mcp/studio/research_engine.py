@@ -1,0 +1,780 @@
+"""Research Agent Orchestrator: topic -> queries -> literature map -> deliverables."""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+import uuid
+from collections.abc import AsyncIterator
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Literal
+
+import aiosqlite
+import httpx
+from pydantic import BaseModel, Field
+
+from openscholar_mcp import server as mcp_server
+from openscholar_mcp.core.aggregator import PaperAggregator
+from openscholar_mcp.core.dedup import normalize_title
+from openscholar_mcp.core.journal_tags import parse_cas_tier
+from openscholar_mcp.core.models import Paper, PaperSummary, SearchFilter, normalize_doi
+from openscholar_mcp.studio.llm_client import LLMConfig, complete_json
+from openscholar_mcp.studio.tool_runner import execute_studio_tool
+
+ResearchMode = Literal["fast", "deep"]
+RunStage = Literal[
+    "checkpoint_queries",
+    "collecting",
+    "snowballing",
+    "mapping",
+    "checkpoint_map",
+    "error",
+]
+
+
+class SubQueryPlan(BaseModel):
+    """Editable sub-direction query generated at Checkpoint 1."""
+
+    id: str
+    name: str
+    query: str
+    enabled: bool = True
+
+
+class MapPaperNode(BaseModel):
+    """Single paper leaf rendered on the Direction Literature Map."""
+
+    id: str
+    doi: str | None = None
+    arxiv_id: str | None = None
+    openalex_id: str | None = None
+    title: str
+    short_title: str
+    authors: list[str] = Field(default_factory=list)
+    year: int | None = None
+    venue: str | None = None
+    cas_tier: str | None = None
+    citation_count: int | None = None
+    is_open_access: bool = False
+    pdf_url: str | None = None
+    abstract: str | None = None
+    quality_score: float = 0.0
+    branch_id: str
+    journal_tags: list[str] = Field(default_factory=list)
+
+
+class MapBranch(BaseModel):
+    """Level-1 sub-direction branch on the Direction Literature Map."""
+
+    id: str
+    name: str
+    query: str
+    gap_note: str
+    papers: list[MapPaperNode] = Field(default_factory=list)
+    total_matched: int = 0
+
+
+class CrossLink(BaseModel):
+    """Citation link connecting two papers across different sub-directions."""
+
+    source_paper_id: str
+    target_paper_id: str
+    label: str = "引用关联"
+
+
+class LandscapeMap(BaseModel):
+    """Structured mind-map payload for recent high-quality papers."""
+
+    topic: str
+    year_from: int
+    year_to: int
+    mode: ResearchMode
+    total_candidates: int = 0
+    branches: list[MapBranch] = Field(default_factory=list)
+    links: list[CrossLink] = Field(default_factory=list)
+
+
+class ResearchRun(BaseModel):
+    """Persisted state machine record for one research direction exploration."""
+
+    run_id: str
+    topic: str
+    mode: ResearchMode = "fast"
+    year_from: int = 2024
+    year_to: int = 2026
+    stage: RunStage = "checkpoint_queries"
+    queries: list[SubQueryPlan] = Field(default_factory=list)
+    landscape_map: LandscapeMap | None = None
+    selected_paper_ids: list[str] = Field(default_factory=list)
+    synthesis_markdown: str | None = None
+    warnings: list[str] = Field(default_factory=list)
+    created_at: float = Field(default_factory=time.time)
+    updated_at: float = Field(default_factory=time.time)
+
+
+class ResearchRunStore:
+    """SQLite persistence for ResearchRun records."""
+
+    def __init__(self, db_path: Path) -> None:
+        self._db_path = db_path
+        self._initialized = False
+
+    async def _ensure_schema(self) -> None:
+        if self._initialized:
+            return
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        async with aiosqlite.connect(self._db_path) as db:
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS research_runs (
+                    run_id TEXT PRIMARY KEY,
+                    topic TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            await db.commit()
+        self._initialized = True
+
+    async def save(self, run: ResearchRun) -> None:
+        await self._ensure_schema()
+        run.updated_at = time.time()
+        payload = json.dumps(run.model_dump(), ensure_ascii=False)
+        async with aiosqlite.connect(self._db_path) as db:
+            await db.execute(
+                """
+                INSERT INTO research_runs (run_id, topic, mode, stage, payload, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    topic = excluded.topic,
+                    mode = excluded.mode,
+                    stage = excluded.stage,
+                    payload = excluded.payload,
+                    updated_at = excluded.updated_at
+                """,
+                (run.run_id, run.topic, run.mode, run.stage, payload, run.updated_at),
+            )
+            await db.commit()
+
+    async def get(self, run_id: str) -> ResearchRun | None:
+        await self._ensure_schema()
+        async with (
+            aiosqlite.connect(self._db_path) as db,
+            db.execute(
+                "SELECT payload FROM research_runs WHERE run_id = ?",
+                (run_id,),
+            ) as cursor,
+        ):
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        return ResearchRun.model_validate(json.loads(row[0]))
+
+    async def list_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+        await self._ensure_schema()
+        async with (
+            aiosqlite.connect(self._db_path) as db,
+            db.execute(
+                """
+                SELECT run_id, topic, mode, stage, updated_at
+                FROM research_runs
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ) as cursor,
+        ):
+            rows = await cursor.fetchall()
+        return [
+            {
+                "run_id": r[0],
+                "topic": r[1],
+                "mode": r[2],
+                "stage": r[3],
+                "updated_at": r[4],
+            }
+            for r in rows
+        ]
+
+
+def score_paper_quality(
+    paper: PaperSummary | Paper,
+    year_from: int,
+    year_to: int,
+    rank_pos: int,
+    total_in_branch: int,
+) -> tuple[float, str | None]:
+    """Compute a 0-100 quality score across 5 dimensions and return (score, cas_tier_label)."""
+    current_year = max(datetime.now().year, year_to)
+
+    # 1. Relevance from provider ranking position (0-30)
+    denom = max(1, total_in_branch - 1)
+    rel_ratio = 1.0 - (rank_pos / denom) if total_in_branch > 1 else 1.0
+    rel_score = 30.0 * max(0.0, min(1.0, rel_ratio))
+
+    # 2. Annualized citations log-scaled (0-25)
+    cites = max(0, paper.citation_count or 0)
+    pub_year = paper.year or year_from
+    age = max(0.5, float(current_year - pub_year + 0.5))
+    annual_cites = cites / age
+    cite_score = min(25.0, 25.0 * (math.log1p(annual_cites) / math.log1p(40.0)))
+
+    # 3. CAS partition (中科院分区) (0-25)
+    cas_raw, cas_label = parse_cas_tier(paper.journal_tags)
+    if cas_label is not None:
+        cas_score = 25.0 * (cas_raw / 100.0)
+        display_tier: str | None = cas_label
+    elif (paper.source_ids or {}).get("arxiv"):
+        cas_score = 12.0
+        display_tier = "预印本"
+    else:
+        cas_score = 4.0
+        display_tier = None
+
+    # 4. Recency (0-12)
+    if paper.year is not None and year_from <= paper.year <= year_to:
+        recency_score = 12.0
+    elif paper.year is not None:
+        gap = min(abs(paper.year - year_from), abs(paper.year - year_to))
+        recency_score = max(0.0, 12.0 - gap * 3.0)
+    else:
+        recency_score = 4.0
+
+    # 5. Open Access (0-8)
+    oa_score = 8.0 if paper.is_open_access else 0.0
+
+    total = round(rel_score + cite_score + cas_score + recency_score + oa_score, 1)
+    return total, display_tier
+
+
+def _paper_identity(paper: PaperSummary | Paper) -> str:
+    doi = normalize_doi(paper.doi)
+    if doi:
+        return f"doi:{doi}"
+    arxiv_id = (paper.source_ids or {}).get("arxiv")
+    if arxiv_id:
+        return f"arxiv:{arxiv_id.lower()}"
+    oa_id = (paper.source_ids or {}).get("openalex")
+    if oa_id:
+        return f"oa:{oa_id.lower()}"
+    return f"title:{normalize_title(paper.title)}"
+
+
+def _fallback_short_title(title: str, max_len: int = 24) -> str:
+    cleaned = " ".join(title.split())
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max_len - 1].rstrip() + "…"
+
+
+def _fallback_sub_queries(topic: str, mode: ResearchMode) -> list[SubQueryPlan]:
+    target = topic.strip()
+    templates = [
+        ("核心机理与基础理论", f"{target} mechanism theory"),
+        ("建模与关键方法", f"{target} modeling method"),
+        ("数据驱动与智能预测", f"{target} machine learning prediction"),
+        ("评估基准与工程应用", f"{target} benchmark evaluation application"),
+        ("风险防控与优化设计", f"{target} optimization safety mitigation"),
+    ]
+    count = 4 if mode == "fast" else 5
+    return [
+        SubQueryPlan(id=f"q{i + 1}", name=name, query=q, enabled=True)
+        for i, (name, q) in enumerate(templates[:count])
+    ]
+
+
+async def plan_research_run(
+    topic: str,
+    mode: ResearchMode,
+    year_from: int,
+    year_to: int,
+    llm_config: LLMConfig | None,
+    store: ResearchRunStore,
+    http_client: httpx.AsyncClient | None = None,
+) -> ResearchRun:
+    """Create a ResearchRun at Checkpoint 1 with editable sub-direction English queries."""
+    target_count = 4 if mode == "fast" else 6
+    sys_prompt = (
+        "你是学术检索规划专家。请将用户给出的研究方向拆解为彼此互补的子方向，"
+        "并为每个子方向编写适合在 OpenAlex/Crossref/arXiv 检索的精炼英文关键词。"
+        "严格只输出 JSON 对象，格式为："
+        '{"queries": [{"name": "中文子方向名(4-10字)", "query": "concise English keywords"}]}'
+    )
+    user_prompt = (
+        f"研究方向：{topic}\n"
+        f"子方向数量：{target_count}\n"
+        f"目标年份：{year_from}-{year_to}\n"
+        "注意：query 中不要加布尔括号或引号，用 3-6 个核心英文检索词。"
+    )
+    llm_res = await complete_json(llm_config, sys_prompt, user_prompt, http_client=http_client)
+    queries: list[SubQueryPlan] = []
+    if isinstance(llm_res, dict) and isinstance(llm_res.get("queries"), list):
+        for i, item in enumerate(llm_res["queries"][:target_count]):
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            query = str(item.get("query") or "").strip()
+            if name and query:
+                queries.append(SubQueryPlan(id=f"q{i + 1}", name=name, query=query, enabled=True))
+
+    if not queries:
+        queries = _fallback_sub_queries(topic, mode)
+
+    run = ResearchRun(
+        run_id=f"run_{uuid.uuid4().hex[:10]}",
+        topic=topic.strip(),
+        mode=mode,
+        year_from=year_from,
+        year_to=year_to,
+        stage="checkpoint_queries",
+        queries=queries,
+    )
+    await store.save(run)
+    return run
+
+
+async def execute_research_map(
+    run: ResearchRun,
+    aggregator: PaperAggregator,
+    store: ResearchRunStore,
+    llm_config: LLMConfig | None = None,
+    http_client: httpx.AsyncClient | None = None,
+) -> AsyncIterator[dict[str, Any]]:
+    """Execute search, scoring (with CAS partition), snowballing, and map generation."""
+    enabled_queries = [q for q in run.queries if q.enabled and q.query.strip()]
+    if not enabled_queries:
+        yield {"type": "error", "data": {"message": "请至少启用 1 个检索子方向。"}}
+        yield {"type": "done", "data": {}}
+        return
+
+    per_query_limit = 12 if run.mode == "fast" else 22
+    seed_limit = 6 if run.mode == "fast" else 12
+    papers_per_branch = 4 if run.mode == "fast" else 5
+    run.warnings = []
+
+    try:
+        # Stage 1: Multi-source collecting & dedup
+        run.stage = "collecting"
+        await store.save(run)
+        yield {
+            "type": "stage",
+            "data": {"stage": "collecting", "message": f"正在并发检索 {len(enabled_queries)} 个子方向..."},
+        }
+
+        seen_global: dict[str, tuple[str, int, PaperSummary, float, str | None]] = {}
+        branch_raw: dict[str, list[tuple[str, PaperSummary, float, str | None]]] = {
+            q.id: [] for q in enabled_queries
+        }
+        total_candidates = 0
+
+        for idx, q in enumerate(enabled_queries, start=1):
+            yield {
+                "type": "progress",
+                "data": {"stage": "collecting", "current": idx, "total": len(enabled_queries), "label": q.name},
+            }
+            resp = await aggregator.search_papers(
+                SearchFilter(
+                    query=q.query,
+                    year_from=run.year_from,
+                    year_to=run.year_to,
+                    limit=per_query_limit,
+                    sort_by="relevance",
+                )
+            )
+            for w in resp.warnings:
+                run.warnings.append(f"[{q.name}] {w}")
+                yield {"type": "warning", "data": {"message": f"[{q.name}] {w}"}}
+
+            n_res = len(resp.papers)
+            total_candidates += n_res
+            for rank_pos, p in enumerate(resp.papers):
+                pid = _paper_identity(p)
+                score, cas_label = score_paper_quality(p, run.year_from, run.year_to, rank_pos, n_res)
+                prev = seen_global.get(pid)
+                if prev is None:
+                    seen_global[pid] = (q.id, rank_pos, p, score, cas_label)
+                    branch_raw[q.id].append((pid, p, score, cas_label))
+                elif score > prev[3]:
+                    old_bid = prev[0]
+                    branch_raw[old_bid] = [x for x in branch_raw[old_bid] if x[0] != pid]
+                    seen_global[pid] = (q.id, rank_pos, p, score, cas_label)
+                    branch_raw[q.id].append((pid, p, score, cas_label))
+
+        # Select displayed papers per branch
+        displayed_by_branch: dict[str, list[MapPaperNode]] = {}
+        displayed_ids_to_branch: dict[str, str] = {}
+        doi_or_oa_to_id: dict[str, str] = {}
+        title_to_id: dict[str, str] = {}
+
+        for q in enabled_queries:
+            ranked = sorted(branch_raw[q.id], key=lambda x: x[2], reverse=True)
+            nodes: list[MapPaperNode] = []
+            for pid, p, score, cas_label in ranked[:papers_per_branch]:
+                node = MapPaperNode(
+                    id=pid,
+                    doi=normalize_doi(p.doi),
+                    arxiv_id=(p.source_ids or {}).get("arxiv"),
+                    openalex_id=(p.source_ids or {}).get("openalex"),
+                    title=p.title,
+                    short_title=_fallback_short_title(p.title),
+                    authors=list(p.authors),
+                    year=p.year,
+                    venue=p.venue,
+                    cas_tier=cas_label,
+                    citation_count=p.citation_count,
+                    is_open_access=p.is_open_access,
+                    pdf_url=p.pdf_url,
+                    abstract=None,
+                    quality_score=score,
+                    branch_id=q.id,
+                    journal_tags=list(p.journal_tags),
+                )
+                nodes.append(node)
+                displayed_ids_to_branch[pid] = q.id
+                if node.doi:
+                    doi_or_oa_to_id[f"doi:{node.doi}"] = pid
+                if node.openalex_id:
+                    doi_or_oa_to_id[f"oa:{node.openalex_id.lower()}"] = pid
+                title_to_id[normalize_title(node.title)] = pid
+            displayed_by_branch[q.id] = nodes
+
+        # Stage 2: Snowball citation link discovery across branches
+        run.stage = "snowballing"
+        await store.save(run)
+        yield {
+            "type": "stage",
+            "data": {"stage": "snowballing", "message": "正在探测跨子方向的引用关联..."},
+        }
+
+        all_displayed = [n for q in enabled_queries for n in displayed_by_branch[q.id]]
+        seeds = sorted(
+            [n for n in all_displayed if n.doi or n.openalex_id],
+            key=lambda x: x.quality_score,
+            reverse=True,
+        )[:seed_limit]
+
+        cross_links: list[CrossLink] = []
+        seen_edges: set[tuple[str, str]] = set()
+        for s_idx, seed in enumerate(seeds, start=1):
+            ident = seed.openalex_id or seed.doi
+            if not ident:
+                continue
+            yield {
+                "type": "progress",
+                "data": {"stage": "snowballing", "current": s_idx, "total": len(seeds), "label": seed.short_title},
+            }
+            for direction in ("references", "citations"):
+                try:
+                    cit_res = await aggregator.explore_citations(ident, direction=direction, limit=10)
+                    for w in cit_res.get("warnings") or []:
+                        run.warnings.append(str(w))
+                    for cp in cit_res.get("papers") or []:
+                        cp_doi = normalize_doi(cp.get("doi"))
+                        cp_oa = ((cp.get("source_ids") or {}).get("openalex") or "").lower()
+                        cp_title = normalize_title(cp.get("title") or "")
+                        match_id = (
+                            doi_or_oa_to_id.get(f"doi:{cp_doi}")
+                            if cp_doi
+                            else None
+                        ) or (
+                            doi_or_oa_to_id.get(f"oa:{cp_oa}")
+                            if cp_oa
+                            else None
+                        ) or title_to_id.get(cp_title)
+                        if not match_id or match_id == seed.id:
+                            continue
+                        if displayed_ids_to_branch.get(match_id) == seed.branch_id:
+                            continue
+                        src, dst = (seed.id, match_id) if direction == "references" else (match_id, seed.id)
+                        edge_key = tuple(sorted((src, dst)))
+                        if edge_key in seen_edges:
+                            continue
+                        seen_edges.add(edge_key)
+                        cross_links.append(CrossLink(source_paper_id=src, target_paper_id=dst, label="引用关联"))
+                        if len(cross_links) >= 8:
+                            break
+                except Exception as exc:  # noqa: BLE001
+                    run.warnings.append(f"引文探测降级 ({ident}): {exc}")
+                if len(cross_links) >= 8:
+                    break
+            if len(cross_links) >= 8:
+                break
+
+        # Stage 3: Batched short Chinese titles & gap notes via LLM (optional, clean fallback)
+        run.stage = "mapping"
+        await store.save(run)
+        yield {
+            "type": "stage",
+            "data": {"stage": "mapping", "message": "正在生成方向文献地图与待解决问题标注..."},
+        }
+
+        short_titles: dict[str, str] = {}
+        gap_notes: dict[str, str] = {}
+        if all_displayed:
+            payload_for_llm = {
+                "topic": run.topic,
+                "branches": [
+                    {
+                        "id": q.id,
+                        "name": q.name,
+                        "papers": [{"id": n.id, "title": n.title} for n in displayed_by_branch[q.id]],
+                    }
+                    for q in enabled_queries
+                ],
+            }
+            sys_prompt = (
+                "你是资深科研综述助手。请为每篇论文生成简洁准确的中文短标题（10-18字），"
+                "并为每个子方向写一条简洁的待解决问题便签（以'待解决：'开头，不超过22字）。"
+                "严格只输出 JSON："
+                '{"short_titles": {"paper_id": "中文短标题"}, "gap_notes": {"branch_id": "待解决：..."}}'
+            )
+            llm_out = await complete_json(
+                llm_config,
+                sys_prompt,
+                json.dumps(payload_for_llm, ensure_ascii=False),
+                http_client=http_client,
+            )
+            if isinstance(llm_out, dict):
+                st = llm_out.get("short_titles")
+                if isinstance(st, dict):
+                    short_titles = {str(k): str(v).strip() for k, v in st.items() if str(v).strip()}
+                gn = llm_out.get("gap_notes")
+                if isinstance(gn, dict):
+                    gap_notes = {str(k): str(v).strip() for k, v in gn.items() if str(v).strip()}
+
+        branches: list[MapBranch] = []
+        for q in enabled_queries:
+            nodes = displayed_by_branch[q.id]
+            for node in nodes:
+                if node.id in short_titles:
+                    node.short_title = short_titles[node.id]
+            raw_gap = gap_notes.get(q.id) or "待解决：跨工况验证与公开基准仍待完善"
+            if not raw_gap.startswith("待解决"):
+                raw_gap = f"待解决：{raw_gap}"
+            branches.append(
+                MapBranch(
+                    id=q.id,
+                    name=q.name,
+                    query=q.query,
+                    gap_note=raw_gap,
+                    papers=nodes,
+                    total_matched=len(branch_raw[q.id]),
+                )
+            )
+
+        run.landscape_map = LandscapeMap(
+            topic=run.topic,
+            year_from=run.year_from,
+            year_to=run.year_to,
+            mode=run.mode,
+            total_candidates=total_candidates,
+            branches=branches,
+            links=cross_links,
+        )
+        run.stage = "checkpoint_map"
+        await store.save(run)
+        yield {"type": "map_ready", "data": {"run": run.model_dump()}}
+    except Exception as exc:  # noqa: BLE001
+        run.stage = "error"
+        run.warnings.append(str(exc))
+        await store.save(run)
+        yield {"type": "error", "data": {"message": f"生成文献地图失败: {exc}"}}
+    finally:
+        yield {"type": "done", "data": {}}
+
+
+def _resolve_selected_nodes(run: ResearchRun, selected_paper_ids: list[str]) -> list[tuple[MapBranch, MapPaperNode]]:
+    if run.landscape_map is None:
+        return []
+    wanted = set(selected_paper_ids)
+    matched: list[tuple[MapBranch, MapPaperNode]] = []
+    for br in run.landscape_map.branches:
+        for p in br.papers:
+            if not wanted or p.id in wanted:
+                matched.append((br, p))
+    return matched
+
+
+async def deliver_from_run(
+    run: ResearchRun,
+    action: Literal["pptx", "citations", "review"],
+    selected_paper_ids: list[str],
+    institution: dict[str, Any] | None,
+    citation_format: str,
+    llm_config: LLMConfig | None,
+    aggregator: PaperAggregator,
+    filename: str | None = None,
+) -> dict[str, Any]:
+    """Generate citations, structured review Markdown, or optional group-meeting PPTX."""
+    pairs = _resolve_selected_nodes(run, selected_paper_ids)
+    if not pairs:
+        return {"error": "当前文献地图为空或未选中有效论文。"}
+
+    if action == "citations":
+        identifiers = [p.doi or p.arxiv_id or p.openalex_id for _, p in pairs]
+        identifiers = [x for x in identifiers if x]
+        if identifiers:
+            res = await mcp_server.export_citations(identifiers=identifiers, fmt=citation_format)  # type: ignore[arg-type]
+            formatted_text = res.get("citations") or res.get("formatted_text") or ""
+            if formatted_text:
+                return {**res, "formatted_text": formatted_text}
+        # Fallback formatting from cached map nodes
+        lines = []
+        for idx, (_, p) in enumerate(pairs, start=1):
+            author_str = p.authors[0] if p.authors else "Unknown"
+            ref_id = f" DOI:{p.doi}" if p.doi else (f" arXiv:{p.arxiv_id}" if p.arxiv_id else "")
+            lines.append(f"[{idx}] {author_str}. {p.title}[J]. {p.venue or 'Journal'}, {p.year or '-'}.{ref_id}")
+        return {"format": citation_format, "formatted_text": "\n".join(lines), "count": len(lines)}
+
+    if action == "review":
+        enriched_items: list[dict[str, Any]] = []
+        for br, p in pairs[:6]:
+            abstract = p.abstract or ""
+            ident = p.doi or p.arxiv_id or p.openalex_id
+            if ident and not abstract:
+                try:
+                    detail = await aggregator.get_paper_detail(ident)
+                    if detail and detail.abstract:
+                        abstract = detail.abstract[:500]
+                except Exception:  # noqa: BLE001
+                    pass
+            enriched_items.append(
+                {
+                    "branch": br.name,
+                    "gap": br.gap_note,
+                    "title": p.title,
+                    "short_title": p.short_title,
+                    "year": p.year,
+                    "venue": p.venue,
+                    "cas_tier": p.cas_tier or "-",
+                    "citations": p.citation_count,
+                    "doi": p.doi or p.arxiv_id or "",
+                    "abstract": abstract,
+                }
+            )
+
+        sys_prompt = (
+            "你是科研综述撰写助手。请基于提供的真实论文信息撰写结构化中文 Markdown 综述，"
+            "必须包含：1) 子方向概览；2) 论文对比三线表；3) 各子方向 Research Gap；4) 参考引文。"
+            "严格只输出 JSON：{\"markdown\": \"...\"}"
+        )
+        llm_res = await complete_json(
+            llm_config,
+            sys_prompt,
+            json.dumps({"topic": run.topic, "papers": enriched_items}, ensure_ascii=False),
+        )
+        if isinstance(llm_res, dict) and isinstance(llm_res.get("markdown"), str) and llm_res["markdown"].strip():
+            md = llm_res["markdown"].strip()
+        else:
+            # Clean deterministic Markdown synthesis fallback
+            table_rows = "\n".join(
+                f"| {p.short_title} | {p.venue or '-'} | {p.cas_tier or '-'} | {p.year or '-'} | {p.citation_count if p.citation_count is not None else '-'} |"
+                for _, p in pairs
+            )
+            by_br: dict[str, list[tuple[MapBranch, MapPaperNode]]] = {}
+            for br, p in pairs:
+                by_br.setdefault(br.id, []).append((br, p))
+            branch_sections = []
+            for items in by_br.values():
+                br = items[0][0]
+                bullets = "\n".join(
+                    f"- **{p.short_title}**（{p.year or '-'}，{p.venue or '-'}，{p.cas_tier or '未分级'}）：{p.title}"
+                    for _, p in items
+                )
+                branch_sections.append(f"### {br.name}\n\n{bullets}\n\n> {br.gap_note}")
+            md = (
+                f"## {run.topic} · 近期高质量文献综述\n\n"
+                + "\n\n".join(branch_sections)
+                + "\n\n### 文献横向对比表\n\n"
+                "| 论文 | 期刊 / 平台 | 中科院分区 | 年份 | 被引 |\n"
+                "| --- | --- | --- | --- | --- |\n"
+                + table_rows
+            )
+        return {"markdown": md, "count": len(pairs)}
+
+    # action == "pptx"
+    by_branch: dict[str, tuple[MapBranch, list[MapPaperNode]]] = {}
+    for br, p in pairs:
+        if br.id not in by_branch:
+            by_branch[br.id] = (br, [])
+        by_branch[br.id][1].append(p)
+
+    branches_list = list(by_branch.values())
+    toc_items = [
+        {"num": f"{i + 1:02d}", "title": br.name, "subtitle": f"纳入 {len(ps)} 篇高质量文献"}
+        for i, (br, ps) in enumerate(branches_list[:4])
+    ]
+    toc_items.append({"num": f"{len(toc_items) + 1:02d}", "title": "横向对比与研究空白", "subtitle": "三线表矩阵与待解决问题"})
+
+    pillar_cards = [
+        {
+            "badge": f"{i + 1:02d}",
+            "heading": br.name,
+            "body": "；".join(p.short_title for p in ps[:3]),
+            "highlight": br.gap_note,
+        }
+        for i, (br, ps) in enumerate(branches_list[:3])
+    ]
+    gap_left = [f"{br.name}：代表作 {ps[0].short_title}（{ps[0].year or '-'}）" for br, ps in branches_list[:3] if ps]
+    gap_right = [f"{br.name}：{br.gap_note.replace('待解决：', '')}" for br, _ in branches_list[:4]]
+
+    table_rows = [
+        [
+            p.short_title,
+            (p.venue or "-")[:22],
+            p.cas_tier or "-",
+            str(p.year or "-"),
+            str(p.citation_count if p.citation_count is not None else "-"),
+        ]
+        for _, p in pairs[:6]
+    ]
+    refs = [
+        f"{p.authors[0] if p.authors else 'Unknown'}. {p.title}[J]. {p.venue or '-'}, {p.year or '-'}. {p.doi or p.arxiv_id or ''}".strip()
+        for _, p in pairs[:6]
+    ]
+    inst = institution or {}
+    slides: list[dict[str, Any]] = [
+        {
+            "layout": "cover",
+            "title": run.topic,
+            "subtitle": f"近 {run.year_from}-{run.year_to} 高质量文献调研汇报",
+            "author": inst.get("presenter") or "",
+        },
+        {"layout": "toc", "title": "汇报目录", "toc_items": toc_items},
+        {"layout": "pillars", "title": f"{run.topic} — 子方向布局", "cards": pillar_cards},
+        {
+            "layout": "two_column",
+            "title": "子方向代表作与待解决问题",
+            "left_title": "近期代表性工作",
+            "left_bullets": gap_left,
+            "right_title": "研究空白（Research Gap）",
+            "right_bullets": gap_right,
+            "right_emphasis": True,
+        },
+        {
+            "layout": "comparison_table",
+            "title": "多文献横向对比矩阵",
+            "table_headers": ["论文", "期刊 / 平台", "中科院分区", "年份", "被引"],
+            "table_rows": table_rows,
+            "column_widths": [3.0, 1.8, 1.3, 0.8, 0.8],
+        },
+        {"layout": "references", "title": "参考文献", "bullets": refs},
+        {
+            "layout": "closing",
+            "title": "致谢与交流",
+            "subtitle": "感谢聆听 · 敬请批评指正",
+            "author": inst.get("presenter") or "",
+            "contact_info": inst.get("contact") or "",
+        },
+    ]
+    out_name = filename or "research_landscape_report.pptx"
+    return await execute_studio_tool(
+        "generate_meeting_pptx",
+        {"output_path": out_name, "slides": slides, "institution": inst},
+        institution_override=inst,
+    )

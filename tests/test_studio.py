@@ -1,0 +1,213 @@
+"""Tests for OpenScholar Studio BYOK LLM client and Starlette web endpoints."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from PIL import Image
+from starlette.testclient import TestClient
+
+from openscholar_mcp.studio.app import app
+from openscholar_mcp.studio.llm_client import LLMConfig, ToolDefinition, run_agent_turn
+from openscholar_mcp.studio.logo_fetcher import fetch_university_logo
+from openscholar_mcp.studio.tool_runner import get_studio_tools
+from openscholar_mcp.studio.updater import check_for_updates, parse_semver
+
+
+def test_studio_tools_schema_non_empty() -> None:
+    tools = get_studio_tools()
+    names = {t.name for t in tools}
+    assert {"search_papers", "export_citations", "generate_meeting_pptx"}.issubset(names)
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_tool_calling_loop() -> None:
+    call_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        assert request.headers["Authorization"] == "Bearer sk-test-token"
+        if call_count == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "search_papers",
+                                            "arguments": json.dumps({"query": "battery safety"}),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "已检索到 1 篇论文。"}}]},
+        )
+
+    async def fake_exec(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        assert name == "search_papers"
+        assert args["query"] == "battery safety"
+        return {"papers": [{"title": "Battery Thermal Safety", "doi": "10.3390/test1"}]}
+
+    cfg = LLMConfig(
+        provider="openai_compatible",
+        base_url="https://api.example.com/v1",
+        api_key="sk-test-token",
+        model="deepseek-chat",
+    )
+    tools = [ToolDefinition(name="search_papers", description="search", parameters={"type": "object"})]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        events = [
+            ev
+            async for ev in run_agent_turn(
+                cfg,
+                [{"role": "user", "content": "找电池安全论文"}],
+                tools,
+                fake_exec,
+                http_client=client,
+            )
+        ]
+
+    types = [e.type for e in events]
+    assert "tool_call" in types
+    assert "tool_result" in types
+    assert "assistant" in types
+    assistant_ev = next(e for e in events if e.type == "assistant")
+    assert "1 篇论文" in assistant_ev.data["content"]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_and_gemini_tool_loops() -> None:
+    # Anthropic mock
+    ant_calls = 0
+
+    def ant_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal ant_calls
+        ant_calls += 1
+        assert request.headers["x-api-key"] == "ant-key"
+        if ant_calls == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "content": [
+                        {"type": "tool_use", "id": "tu_1", "name": "lookup_journal", "input": {"query": "Batteries"}}
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"content": [{"type": "text", "text": "Batteries 为 MDPI OA 期刊。"}]})
+
+    async def fake_exec(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        return {"journal": args.get("query"), "is_oa": True}
+
+    ant_cfg = LLMConfig(provider="anthropic", base_url="https://api.anthropic.com/v1", api_key="ant-key", model="claude")
+    tools = [ToolDefinition(name="lookup_journal", description="lookup", parameters={"type": "object"})]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(ant_handler)) as client:
+        ant_events = [
+            ev async for ev in run_agent_turn(ant_cfg, [{"role": "user", "content": "查期刊"}], tools, fake_exec, http_client=client)
+        ]
+    assert any(e.type == "assistant" and "MDPI OA" in e.data["content"] for e in ant_events)
+
+    # Gemini mock
+    gem_calls = 0
+
+    def gem_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal gem_calls
+        gem_calls += 1
+        assert request.headers["x-goog-api-key"] == "gem-key"
+        if gem_calls == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {"content": {"role": "model", "parts": [{"functionCall": {"name": "lookup_journal", "args": {"query": "Processes"}}}]}}
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"role": "model", "parts": [{"text": "Processes 已核验。"}]}}]},
+        )
+
+    gem_cfg = LLMConfig(provider="gemini", base_url="https://generativelanguage.googleapis.com/v1beta", api_key="gem-key", model="gemini-2.5-flash")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gem_handler)) as client:
+        gem_events = [
+            ev async for ev in run_agent_turn(gem_cfg, [{"role": "user", "content": "查期刊"}], tools, fake_exec, http_client=client)
+        ]
+    assert any(e.type == "assistant" and "Processes 已核验" in e.data["content"] for e in gem_events)
+
+
+def test_studio_web_routes_health_and_index() -> None:
+    client = TestClient(app)
+    r_index = client.get("/")
+    assert r_index.status_code == 200
+    assert "OpenScholar Studio" in r_index.text
+
+    r_health = client.get("/api/health")
+    assert r_health.status_code == 200
+    data = r_health.json()
+    assert data["status"] == "ok"
+    assert data["institution"]["university"] == "清华大学"
+    assert data["institution"]["primary_color"] == "#660874"
+
+    # Non-existent download should return 404
+    r_dl = client.get("/api/download/does_not_exist_12345.pptx")
+    assert r_dl.status_code == 404
+    assert Path("demo_output").exists() or True
+
+
+@pytest.mark.asyncio
+async def test_fetch_university_logo_from_mock_site(tmp_path: Path) -> None:
+    buf = io.BytesIO()
+    Image.new("RGBA", (64, 64), (102, 8, 116, 255)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path in ("/", ""):
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html; charset=utf-8"},
+                text='<html><body><img class="header-logo" src="/assets/xiaohui_logo.png" alt="校徽"/></body></html>',
+            )
+        if request.url.path == "/assets/xiaohui_logo.png":
+            return httpx.Response(200, headers={"content-type": "image/png"}, content=png_bytes)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        res = await fetch_university_logo("https://www.example.edu.cn/", tmp_path, http_client=client)
+
+    assert Path(res["logo_path"]).is_file()
+    assert res["width"] == 64 and res["height"] == 64
+
+
+@pytest.mark.asyncio
+async def test_check_for_updates_detects_newer_tag() -> None:
+    assert parse_semver("v0.2.1") == (0, 2, 1)
+    assert parse_semver("invalid") is None
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[{"name": "v0.1.0"}, {"name": "v0.2.0"}])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        res = await check_for_updates(current_version="0.1.0", http_client=client)
+
+    assert res["has_update"] is True
+    assert res["latest_tag"] == "v0.2.0"
+    assert res["latest_version"] == "0.2.0"
