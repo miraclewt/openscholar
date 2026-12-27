@@ -1,4 +1,4 @@
-"""Check remote Gitee repository tags for newer OpenScholar releases."""
+"""Check remote GitHub repository tags for newer OpenScholar releases."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import httpx
 
 from openscholar_mcp import __version__
 
-DEFAULT_REPO_SLUG = "Wujack12/openscholar"
+DEFAULT_REPO_SLUG = "miraclewt/openscholar"
 _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
 
 
@@ -26,13 +26,16 @@ async def check_for_updates(
     repo_slug: str = DEFAULT_REPO_SLUG,
     http_client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
-    """Query Gitee tags API and compare the latest semver tag against current_version."""
+    """Query GitHub tags API and compare the latest semver tag against current_version."""
     cur_tuple = parse_semver(current_version) or (0, 0, 0)
-    tags_url = f"https://gitee.com/api/v5/repos/{repo_slug}/tags"
-    release_page = f"https://gitee.com/{repo_slug}/tags"
+    tags_url = f"https://api.github.com/repos/{repo_slug}/tags"
+    release_page = f"https://github.com/{repo_slug}/releases"
 
     owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(6.0, connect=4.0))
+    client = http_client or httpx.AsyncClient(
+        timeout=httpx.Timeout(6.0, connect=4.0),
+        headers={"Accept": "application/vnd.github+json"},
+    )
     try:
         resp = await client.get(tags_url)
         if resp.status_code == 404:

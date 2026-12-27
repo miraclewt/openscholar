@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: ["master", "main"]
+  pull_request:
+    branches: ["master", "main"]
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup uv and Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        shell: pwsh
+        run: uv sync --extra ppt
+
+      - name: Run ruff and pytest
+        shell: pwsh
+        run: |
+          uv run --no-sync ruff check src tests
+          uv run --no-sync pytest -v
+
+      - name: Build frontend
+        shell: pwsh
+        run: |
+          Set-Location frontend
+          npm ci --no-audit --no-fund
+          npm run build

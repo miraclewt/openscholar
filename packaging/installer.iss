@@ -4,7 +4,7 @@
   #define MyAppVersion "0.1.0"
 #endif
 #define MyAppPublisher "OpenScholar Contributors"
-#define MyAppURL "https://gitee.com/Wujack12/openscholar"
+#define MyAppURL "https://github.com/miraclewt/openscholar"
 #define MyAppExeName "OpenScholarStudio.exe"
 
 [Setup]
