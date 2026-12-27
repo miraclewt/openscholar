@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from openscholar_mcp import server as mcp_server
+from openscholar_mcp.core.models import PaperSummary
 from openscholar_mcp.studio.llm_client import ToolDefinition
 
 
@@ -190,6 +193,57 @@ def _resolve_safe_pptx_path(raw_path: str | None) -> Path:
     return (EXPORTS_DIR / name).resolve()
 
 
+async def _rank_and_enrich_search_result(res: dict[str, Any]) -> dict[str, Any]:
+    """Score papers by relevance + CAS partition + citations + recency + OA, and pre-fetch top abstracts."""
+    from openscholar_mcp.studio.research_engine import score_paper_quality
+
+    raw_papers = res.get("papers")
+    if not isinstance(raw_papers, list) or not raw_papers:
+        return res
+
+    cur_year = datetime.now().year
+    total = len(raw_papers)
+    scored: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_papers):
+        if not isinstance(item, dict):
+            continue
+        summary = PaperSummary.model_validate(item)
+        q_score, cas_tier = score_paper_quality(
+            summary,
+            year_from=cur_year - 3,
+            year_to=cur_year,
+            rank_pos=idx,
+            total_in_branch=total,
+        )
+        enriched = dict(item)
+        enriched["quality_score"] = q_score
+        if cas_tier:
+            enriched["cas_tier"] = cas_tier
+        scored.append(enriched)
+
+    scored.sort(key=lambda x: float(x.get("quality_score") or 0.0), reverse=True)
+
+    # Batch-enrich top 4 papers with abstracts in a single parallel stage
+    agg = mcp_server.get_aggregator()
+
+    async def _fill_abstract(entry: dict[str, Any]) -> None:
+        if entry.get("abstract"):
+            return
+        src_ids = entry.get("source_ids") or {}
+        ident = entry.get("doi") or src_ids.get("arxiv") or src_ids.get("openalex")
+        if not ident:
+            return
+        try:
+            detail = await agg.get_paper_detail(str(ident))
+            if detail and detail.abstract:
+                entry["abstract"] = detail.abstract[:600]
+        except Exception:  # noqa: BLE001
+            pass
+
+    await asyncio.gather(*(_fill_abstract(p) for p in scored[:4]))
+    return {**res, "papers": scored, "ranked_by": "relevance_and_quality"}
+
+
 async def execute_studio_tool(
     name: str,
     arguments: dict[str, Any],
@@ -198,7 +252,8 @@ async def execute_studio_tool(
     """Execute one OpenScholar MCP tool in-process and return JSON-serializable dict."""
     try:
         if name == "search_papers":
-            return await mcp_server.search_papers(**arguments)
+            raw_res = await mcp_server.search_papers(**arguments)
+            return await _rank_and_enrich_search_result(raw_res)
         if name == "get_paper_detail":
             return await mcp_server.get_paper_detail(**arguments)
         if name == "explore_citations":

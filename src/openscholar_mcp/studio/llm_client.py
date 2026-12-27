@@ -15,10 +15,10 @@ DEFAULT_SYSTEM_PROMPT = """你是 OpenScholar 学术科研助手，面向研究�
 
 核心原则：
 1. 绝不编造论文标题、作者、年份、DOI、arXiv ID 或实验数值；所有文献事实必须来自工具返回的真实数据。
-2. 当用户需要找文献时，优先调用 search_papers（可按需传 mdpi_only、open_access_only、sources）；需要引用网络时调用 explore_citations；需要精读全文时调用 get_open_access_fulltext。
-3. 当用户需要导出参考文献时，调用 export_citations（支持 gbt7714、bibtex、ris、apa）。
-4. 当用户需要制作组会汇报 PPT 时，先基于检索和精读结果整理结构化 slides（包含 cover、toc、pillars/two_column、comparison_table、references、closing），再调用 generate_meeting_pptx 直接生成单个干净的 .pptx 文件（三线表 + 校色克制版式），并将最终文件路径明确告知用户。
-5. 回答简洁、结构化、严谨，区分已核验事实与待补充内容。"""
+2. search_papers 已内置去重、中科院分区匹配、五维质量打分排序，并会自动为前几篇最优文献预取摘要；通常只需 1-2 次检索即可直接基于高分文献回答，无需逐篇串行调用 get_paper_detail。
+3. 需要引用网络时调用 explore_citations；需要精读全文时调用 get_open_access_fulltext；需要导出参考文献时调用 export_citations。
+4. 仅当用户明确需要制作组会 PPT 时，再调用 generate_meeting_pptx。
+5. 回答简洁、结构化、严谨，优先呈现最相关且质量最高的文献与结论。"""
 
 
 class LLMConfig(BaseModel):
@@ -236,7 +236,26 @@ async def _run_openai_loop(
                 }
             )
 
-    yield StreamEvent(type="error", data={"message": f"达到最大工具调用轮次 ({max_rounds})，已停止。"})
+    yield StreamEvent(type="thinking", data={"round": max_rounds + 1})
+    conv.append(
+        {
+            "role": "user",
+            "content": "请直接基于以上已经检索并按相关度与质量排序的真实文献，给出最优、结构化的最终回答（不要再调用工具）。",
+        }
+    )
+    resp = await client.post(
+        url,
+        headers=headers,
+        json={
+            "model": config.model,
+            "messages": conv,
+            "temperature": config.temperature,
+            "max_tokens": config.max_tokens,
+        },
+    )
+    resp.raise_for_status()
+    final_msg = ((resp.json().get("choices") or [{}])[0]).get("message") or {}
+    yield StreamEvent(type="assistant", data={"content": final_msg.get("content") or ""})
 
 
 async def _run_anthropic_loop(
@@ -308,7 +327,28 @@ async def _run_anthropic_loop(
             )
         conv.append({"role": "user", "content": tool_results_content})
 
-    yield StreamEvent(type="error", data={"message": f"达到最大工具调用轮次 ({max_rounds})，已停止。"})
+    yield StreamEvent(type="thinking", data={"round": max_rounds + 1})
+    conv.append(
+        {
+            "role": "user",
+            "content": "请直接基于以上已经检索并按相关度与质量排序的真实文献，给出最优、结构化的最终回答（不要再调用工具）。",
+        }
+    )
+    final_resp = await client.post(
+        url,
+        headers=headers,
+        json={
+            "model": config.model,
+            "system": config.system_prompt,
+            "messages": conv,
+            "max_tokens": config.max_tokens,
+            "temperature": config.temperature,
+        },
+    )
+    final_resp.raise_for_status()
+    final_blocks = final_resp.json().get("content") or []
+    final_texts = [b.get("text", "") for b in final_blocks if b.get("type") == "text"]
+    yield StreamEvent(type="assistant", data={"content": "\n".join(p for p in final_texts if p)})
 
 
 async def _run_gemini_loop(
@@ -382,7 +422,30 @@ async def _run_gemini_loop(
             )
         contents.append({"role": "user", "parts": resp_parts})
 
-    yield StreamEvent(type="error", data={"message": f"达到最大工具调用轮次 ({max_rounds})，已停止。"})
+    yield StreamEvent(type="thinking", data={"round": max_rounds + 1})
+    contents.append(
+        {
+            "role": "user",
+            "parts": [{"text": "请直接基于以上已经检索并按相关度与质量排序的真实文献，给出最优、结构化的最终回答（不要再调用工具）。"}],
+        }
+    )
+    final_resp = await client.post(
+        url,
+        headers=headers,
+        json={
+            "systemInstruction": {"parts": [{"text": config.system_prompt}]},
+            "contents": contents,
+            "generationConfig": {
+                "temperature": config.temperature,
+                "maxOutputTokens": config.max_tokens,
+            },
+        },
+    )
+    final_resp.raise_for_status()
+    final_cand = (final_resp.json().get("candidates") or [{}])[0]
+    final_parts = (final_cand.get("content") or {}).get("parts") or []
+    final_texts = [p.get("text", "") for p in final_parts if "text" in p]
+    yield StreamEvent(type="assistant", data={"content": "\n".join(t for t in final_texts if t)})
 
 
 def _parse_json_object(raw_text: str) -> dict[str, Any] | None:

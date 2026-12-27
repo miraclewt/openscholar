@@ -264,3 +264,88 @@ def test_studio_settings_persistence_roundtrip(tmp_path: Path, monkeypatch: pyte
     r_get = client.get("/api/settings")
     assert r_get.status_code == 200
     assert r_get.json()["llmCfg"]["api_key"] == "sk-persist-123"
+
+
+@pytest.mark.asyncio
+async def test_max_rounds_triggers_graceful_final_synthesis() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        payload = json.loads(request.content.decode("utf-8"))
+        if "tools" in payload:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": f"call_{calls}",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "search_papers",
+                                            "arguments": json.dumps({"query": f"q{calls}"}),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "已按质量排序输出最优文献总结。"}}]},
+        )
+
+    async def fake_exec(_name: str, _args: dict[str, Any]) -> dict[str, Any]:
+        return {"papers": [{"title": "Sample Paper", "quality_score": 88.5}]}
+
+    cfg = LLMConfig(provider="openai_compatible", base_url="https://api.example.com/v1", api_key="sk-test", model="m")
+    tools = [ToolDefinition(name="search_papers", description="search", parameters={"type": "object"})]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        events = [
+            ev
+            async for ev in run_agent_turn(
+                cfg,
+                [{"role": "user", "content": "复杂检索"}],
+                tools,
+                fake_exec,
+                max_rounds=2,
+                http_client=client,
+            )
+        ]
+
+    assert any(e.type == "assistant" and "最优文献总结" in e.data["content"] for e in events)
+    assert not any(e.type == "error" for e in events)
+
+
+@pytest.mark.asyncio
+async def test_studio_search_papers_quality_ranking_and_abstract_prefetch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from openscholar_mcp import server as mcp_server
+    from openscholar_mcp.core.models import Paper
+    from openscholar_mcp.studio.tool_runner import _rank_and_enrich_search_result
+
+    class _MockAgg:
+        async def get_paper_detail(self, identifier: str) -> Paper | None:
+            if identifier == "10.1000/top":
+                return Paper(doi="10.1000/top", title="Top Paper", abstract="Full verified abstract.")
+            return None
+
+    monkeypatch.setattr(mcp_server, "get_aggregator", lambda: _MockAgg())
+    raw = {
+        "papers": [
+            {"doi": "10.1000/old", "title": "Old Low", "year": 2018, "citation_count": 1, "is_open_access": False, "journal_tags": []},
+            {"doi": "10.1000/top", "title": "Top Paper", "year": 2025, "citation_count": 60, "is_open_access": True, "journal_tags": ["中科院1区 Top"]},
+        ]
+    }
+    res = await _rank_and_enrich_search_result(raw)
+    assert res["ranked_by"] == "relevance_and_quality"
+    assert res["papers"][0]["doi"] == "10.1000/top"
+    assert res["papers"][0]["cas_tier"] == "中科院1区 Top"
+    assert res["papers"][0]["abstract"] == "Full verified abstract."
