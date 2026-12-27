@@ -13,7 +13,7 @@ Push-Location $Root
 try {
     Write-Host "==> 1. Updating version to $CleanVer..."
     (Get-Content "src/openscholar_mcp/__init__.py" -Raw) -replace '__version__\s*=\s*"[^"]+"', "__version__ = `"$CleanVer`"" | Set-Content "src/openscholar_mcp/__init__.py" -NoNewline
-    (Get-Content "pyproject.toml" -Raw) -replace 'version\s*=\s*"[^"]+"', "version = `"$CleanVer`"" | Set-Content "pyproject.toml" -NoNewline
+    (Get-Content "pyproject.toml" -Raw) -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$CleanVer`"" | Set-Content "pyproject.toml" -NoNewline
 
     Write-Host "==> 2. Running ruff and pytest..."
     uv run --no-sync ruff check src tests

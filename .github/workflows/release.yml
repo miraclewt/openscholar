@@ -64,7 +64,7 @@ jobs:
           $nextTag = "v$nextVer"
 
           (Get-Content "src/openscholar_mcp/__init__.py" -Raw) -replace '__version__\s*=\s*"[^"]+"', "__version__ = `"$nextVer`"" | Set-Content "src/openscholar_mcp/__init__.py" -NoNewline
-          (Get-Content "pyproject.toml" -Raw) -replace 'version\s*=\s*"[^"]+"', "version = `"$nextVer`"" | Set-Content "pyproject.toml" -NoNewline
+          (Get-Content "pyproject.toml" -Raw) -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$nextVer`"" | Set-Content "pyproject.toml" -NoNewline
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
