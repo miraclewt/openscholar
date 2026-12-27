@@ -1269,7 +1269,7 @@ export default function App() {
                     检查远端新版本
                   </Button>
                   <Text type="secondary" style={{ fontSize: 12 }}>
-                    开源协议：NMIC License（禁止 Anthropic 使用）
+                    开源协议：MIT + No Claude License（禁止 Anthropic / Claude 使用）
                   </Text>
                 </Space>
               ),

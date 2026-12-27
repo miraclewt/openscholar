@@ -173,4 +173,4 @@ JSON 格式示例：
 
 ## License
 
-MIT License
+MIT + No Claude License (see [LICENSE](LICENSE)).
