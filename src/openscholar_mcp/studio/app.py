@@ -5,6 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
+import sys
+import threading
 import webbrowser
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -503,10 +506,53 @@ async def api_launch_installer(request: Request) -> JSONResponse:
     if not target.is_file() or target.parent != allowed_dir or target.suffix.lower() != ".exe":
         return JSONResponse({"error": "非法的安装包路径"}, status_code=400)
     try:
-        os.startfile(str(target))  # type: ignore[attr-defined]
-        return JSONResponse({"ok": True, "launched": str(target)})
+        popen_kwargs: dict[str, Any] = {"close_fds": True}
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = (
+                subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            )
+        subprocess.Popen([str(target)], **popen_kwargs)
+        if getattr(sys, "frozen", False):
+            threading.Timer(0.6, lambda: os._exit(0)).start()
+        return JSONResponse({"ok": True, "launched": str(target), "restarting": True})
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"error": f"启动安装程序失败: {exc}"}, status_code=400)
+
+
+def _studio_settings_path() -> Path:
+    return (get_settings().cache_dir / "studio_settings.json").resolve()
+
+
+async def api_get_settings(_request: Request) -> JSONResponse:
+    path = _studio_settings_path()
+    if not path.is_file():
+        return JSONResponse({})
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return JSONResponse(data if isinstance(data, dict) else {})
+    except Exception:  # noqa: BLE001
+        return JSONResponse({})
+
+
+async def api_save_settings(request: Request) -> JSONResponse:
+    body = await request.json()
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "Invalid settings payload"}, status_code=400)
+    path = _studio_settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except Exception:  # noqa: BLE001
+            existing = {}
+    for key in ("presetKey", "llmCfg", "institution"):
+        if key in body:
+            existing[key] = body[key]
+    path.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+    return JSONResponse({"ok": True})
 
 
 def create_app() -> Starlette:
@@ -514,6 +560,8 @@ def create_app() -> Starlette:
     routes: list[Any] = [
         Route("/", index, methods=["GET"]),
         Route("/api/health", health, methods=["GET"]),
+        Route("/api/settings", api_get_settings, methods=["GET"]),
+        Route("/api/settings", api_save_settings, methods=["POST"]),
         Route("/api/check-update", api_check_update, methods=["GET"]),
         Route("/api/download-update", api_download_update, methods=["POST"]),
         Route("/api/launch-installer", api_launch_installer, methods=["POST"]),

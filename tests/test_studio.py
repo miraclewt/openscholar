@@ -245,3 +245,22 @@ async def test_check_for_updates_detects_newer_tag(tmp_path: Path) -> None:
         )
         assert Path(dl["saved_path"]).is_file()
         assert dl["size_bytes"] == 2050
+
+
+def test_studio_settings_persistence_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENSCHOLAR_CACHE_DIR", str(tmp_path))
+    client = TestClient(app)
+
+    r_post = client.post(
+        "/api/settings",
+        json={
+            "presetKey": "deepseek",
+            "llmCfg": {"provider": "openai_compatible", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat", "api_key": "sk-persist-123"},
+        },
+    )
+    assert r_post.status_code == 200
+    assert r_post.json()["ok"] is True
+
+    r_get = client.get("/api/settings")
+    assert r_get.status_code == 200
+    assert r_get.json()["llmCfg"]["api_key"] == "sk-persist-123"

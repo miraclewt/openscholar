@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   BookOutlined,
   CheckCircleOutlined,
@@ -206,14 +206,29 @@ export default function App() {
     size_bytes: number;
   } | null>(null);
 
+  const settingsLoadedRef = useRef(false);
   const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0];
 
   useEffect(() => {
     localStorage.setItem("os_llm_cfg", JSON.stringify({ presetKey, llmCfg }));
+    if (settingsLoadedRef.current) {
+      fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ presetKey, llmCfg }),
+      }).catch(() => {});
+    }
   }, [presetKey, llmCfg]);
 
   useEffect(() => {
     localStorage.setItem("os_inst_cfg", JSON.stringify(institution));
+    if (settingsLoadedRef.current) {
+      fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ institution }),
+      }).catch(() => {});
+    }
   }, [institution]);
 
   useEffect(() => {
@@ -242,6 +257,26 @@ export default function App() {
     }
   };
 
+  const handleLaunchInstaller = async (overridePath?: string) => {
+    const targetPath = overridePath || downloadedInstaller?.saved_path;
+    if (!targetPath) return;
+    try {
+      const res = await fetch("/api/launch-installer", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ saved_path: targetPath }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        msgApi.success("已启动新版本安装向导，当前程序即将自动关闭...");
+      } else {
+        msgApi.error(data.error || "启动失败");
+      }
+    } catch (e) {
+      msgApi.error(String(e));
+    }
+  };
+
   const handleDownloadUpdate = async () => {
     setDownloadingUpdate(true);
     try {
@@ -256,7 +291,8 @@ export default function App() {
       const data = await res.json();
       if (res.ok && data.saved_path) {
         setDownloadedInstaller(data);
-        msgApi.success(`已下载安装包：${data.filename}`);
+        msgApi.success(`已下载安装包：${data.filename}，正在启动安装...`);
+        await handleLaunchInstaller(data.saved_path);
       } else {
         msgApi.error(data.error || "下载更新失败");
       }
@@ -267,26 +303,20 @@ export default function App() {
     }
   };
 
-  const handleLaunchInstaller = async () => {
-    if (!downloadedInstaller?.saved_path) return;
-    try {
-      const res = await fetch("/api/launch-installer", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ saved_path: downloadedInstaller.saved_path }),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        msgApi.success("已启动安装向导，安装时将自动覆盖旧版本");
-      } else {
-        msgApi.error(data.error || "启动失败");
-      }
-    } catch (e) {
-      msgApi.error(String(e));
-    }
-  };
-
   useEffect(() => {
+    fetch("/api/settings")
+      .then((r) => r.json())
+      .then((saved) => {
+        if (saved && typeof saved === "object") {
+          if (saved.presetKey) setPresetKey(saved.presetKey);
+          if (saved.llmCfg) setLlmCfg((prev) => ({ ...prev, ...saved.llmCfg }));
+          if (saved.institution) setInstitution((prev) => ({ ...prev, ...saved.institution }));
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        settingsLoadedRef.current = true;
+      });
     fetch("/api/health")
       .then((r) => r.json())
       .then((data) => {
@@ -1337,7 +1367,7 @@ export default function App() {
                           showIcon
                           message={`已保存至：${downloadedInstaller.saved_path}`}
                           action={
-                            <Button type="primary" size="small" onClick={handleLaunchInstaller}>
+                            <Button type="primary" size="small" onClick={() => handleLaunchInstaller()}>
                               立即安装
                             </Button>
                           }

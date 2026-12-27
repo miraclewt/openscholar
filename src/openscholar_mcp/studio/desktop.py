@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import webbrowser
+from pathlib import Path
 
 import httpx
 import uvicorn
@@ -69,6 +70,8 @@ def launch_desktop() -> None:
     try:
         import webview
 
+        storage_dir = (Path.home() / "Documents" / "OpenScholarStudio" / "webview_data").resolve()
+        storage_dir.mkdir(parents=True, exist_ok=True)
         webview.create_window(
             "OpenScholar Studio",
             url,
@@ -76,7 +79,7 @@ def launch_desktop() -> None:
             height=860,
             min_size=(1024, 680),
         )
-        webview.start()
+        webview.start(private_mode=False, storage_path=str(storage_dir))
     except Exception:  # noqa: BLE001
         webbrowser.open(url)
         try:
