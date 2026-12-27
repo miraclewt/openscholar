@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any
 
 from openscholar_mcp import server as mcp_server
 from openscholar_mcp.studio.llm_client import ToolDefinition
 
-EXPORTS_DIR = Path("demo_output").resolve()
+
+def _default_exports_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return (Path.home() / "Documents" / "OpenScholarStudio" / "outputs").resolve()
+    return Path("demo_output").resolve()
+
+
+EXPORTS_DIR = _default_exports_dir()
 
 
 def get_studio_tools() -> list[ToolDefinition]:

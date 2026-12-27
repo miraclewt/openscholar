@@ -1,0 +1,30 @@
+version: '1.0'
+name: openscholar-release
+displayName: OpenScholar 自动构建与发布
+triggers:
+  trigger: auto
+  push:
+    tags:
+      - 'v*'
+stages:
+  - name: build-and-release
+    displayName: 测试、打包 EXE 并发布 Release
+    strategy:
+      naturally: true
+    steps:
+      - step: execute@windows
+        name: build_windows_exe
+        displayName: 运行测试并打包 Windows EXE
+        commands:
+          - |
+            $tag = $env:GITEE_REF_NAME
+            if (-not $tag) { $tag = (git describe --tags --abbrev=0) }
+            $ver = $tag.TrimStart('v')
+            uv sync --extra ppt
+            uv pip install pyinstaller pywebview
+            uv run --no-sync ruff check src tests
+            uv run --no-sync pytest -v
+            powershell -ExecutionPolicy Bypass -File scripts/build_exe.ps1 -Version $ver
+            if ($env:GITEE_TOKEN) {
+              powershell -ExecutionPolicy Bypass -File scripts/release_gitee.ps1 -Version $ver -SkipBuild -SkipGitTag
+            }

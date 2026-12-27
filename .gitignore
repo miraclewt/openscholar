@@ -38,3 +38,4 @@ engines/
 demo_output/
 
 frontend/node_modules/
+packaging/*.spec.bak

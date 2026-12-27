@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -46,6 +47,9 @@ class Settings(BaseSettings):
         candidates: list[Path] = []
         if self.ppt_master_dir is not None:
             candidates.append(self.ppt_master_dir)
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "engines" / "ppt-master")
         candidates.append(Path.cwd() / "engines" / "ppt-master")
         repo_root = Path(__file__).resolve().parents[2]
         candidates.append(repo_root / "engines" / "ppt-master")

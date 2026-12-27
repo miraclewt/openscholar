@@ -1,0 +1,74 @@
+"""Desktop GUI launcher for OpenScholar Studio (pywebview + embedded Uvicorn)."""
+
+from __future__ import annotations
+
+import socket
+import threading
+import time
+import webbrowser
+
+import httpx
+import uvicorn
+
+from openscholar_mcp.studio.app import app
+
+
+def _find_free_port(host: str = "127.0.0.1", preferred: int = 8765) -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind((host, preferred))
+            return preferred
+        except OSError:
+            sock.bind((host, 0))
+            return int(sock.getsockname()[1])
+
+
+def _wait_for_server(url: str, timeout: float = 12.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            resp = httpx.get(f"{url}/api/health", timeout=1.0)
+            if resp.status_code == 200:
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.15)
+
+
+def launch_desktop() -> None:
+    """Start the ASGI backend in a background thread and open the desktop window."""
+    host = "127.0.0.1"
+    port = _find_free_port(host=host, preferred=8765)
+    url = f"http://{host}:{port}"
+
+    config = uvicorn.Config(app, host=host, port=port, log_level="warning")
+    server = uvicorn.Server(config)
+
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    _wait_for_server(url)
+
+    try:
+        import webview
+
+        webview.create_window(
+            "OpenScholar Studio",
+            url,
+            width=1360,
+            height=860,
+            min_size=(1024, 680),
+        )
+        webview.start()
+    except Exception:  # noqa: BLE001
+        webbrowser.open(url)
+        try:
+            while thread.is_alive():
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            pass
+    finally:
+        server.should_exit = True
+
+
+if __name__ == "__main__":
+    launch_desktop()
