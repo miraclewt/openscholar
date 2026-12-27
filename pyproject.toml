@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "openscholar-mcp"
-version = "0.1.0"
+version = "0.1.1"
 description = "Cross-disciplinary academic paper search, citation graph exploration, and verified bibliography export MCP server for graduate students."
 readme = "README.md"
 license = { file = "LICENSE" }

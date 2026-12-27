@@ -194,8 +194,17 @@ export default function App() {
     latest_version?: string | null;
     has_update: boolean;
     release_url?: string;
+    download_url?: string | null;
+    asset_name?: string | null;
+    asset_size?: number | null;
   } | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [downloadingUpdate, setDownloadingUpdate] = useState(false);
+  const [downloadedInstaller, setDownloadedInstaller] = useState<{
+    saved_path: string;
+    filename: string;
+    size_bytes: number;
+  } | null>(null);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0];
 
@@ -218,7 +227,11 @@ export default function App() {
       const data = await res.json();
       setUpdateInfo(data);
       if (data.has_update) {
-        msgApi.info(`发现新版本 ${data.latest_tag}，可在系统设置中查看更新`);
+        if (data.download_url && silent) {
+          msgApi.info(`发现新版本 ${data.latest_tag}，可在系统设置「版本与更新」中一键下载安装`);
+        } else if (!silent) {
+          msgApi.info(`发现新版本 ${data.latest_tag}`);
+        }
       } else if (!silent) {
         msgApi.success(`当前已是最新版本 (v${data.current_version})`);
       }
@@ -226,6 +239,50 @@ export default function App() {
       if (!silent) msgApi.warning("检查更新失败，请检查网络连接");
     } finally {
       if (!silent) setCheckingUpdate(false);
+    }
+  };
+
+  const handleDownloadUpdate = async () => {
+    setDownloadingUpdate(true);
+    try {
+      const res = await fetch("/api/download-update", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          download_url: updateInfo?.download_url,
+          asset_name: updateInfo?.asset_name,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data.saved_path) {
+        setDownloadedInstaller(data);
+        msgApi.success(`已下载安装包：${data.filename}`);
+      } else {
+        msgApi.error(data.error || "下载更新失败");
+      }
+    } catch (e) {
+      msgApi.error(`下载异常: ${String(e)}`);
+    } finally {
+      setDownloadingUpdate(false);
+    }
+  };
+
+  const handleLaunchInstaller = async () => {
+    if (!downloadedInstaller?.saved_path) return;
+    try {
+      const res = await fetch("/api/launch-installer", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ saved_path: downloadedInstaller.saved_path }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        msgApi.success("已启动安装向导，安装时将自动覆盖旧版本");
+      } else {
+        msgApi.error(data.error || "启动失败");
+      }
+    } catch (e) {
+      msgApi.error(String(e));
     }
   };
 
@@ -1247,21 +1304,46 @@ export default function App() {
                 <Space direction="vertical" style={{ width: "100%" }} size={14}>
                   <div>
                     <Text type="secondary" style={{ fontSize: 12 }}>当前版本</Text>
-                    <div style={{ fontSize: 16, fontWeight: 600 }}>v{updateInfo?.current_version || "0.1.0"}</div>
+                    <div style={{ fontSize: 16, fontWeight: 600 }}>v{updateInfo?.current_version || "0.1.1"}</div>
                   </div>
                   {updateInfo?.has_update ? (
-                    <Alert
-                      type="info"
-                      showIcon
-                      message={`发现新版本 ${updateInfo.latest_tag}`}
-                      action={
-                        updateInfo.release_url && (
-                          <a href={updateInfo.release_url} target="_blank" rel="noreferrer">
-                            <Button type="primary" size="small">前往更新</Button>
-                          </a>
-                        )
-                      }
-                    />
+                    <Space direction="vertical" style={{ width: "100%" }} size={10}>
+                      <Alert
+                        type="info"
+                        showIcon
+                        message={`发现新版本 ${updateInfo.latest_tag}${updateInfo.asset_name ? ` (${updateInfo.asset_name})` : ""}`}
+                        action={
+                          updateInfo.release_url && (
+                            <a href={updateInfo.release_url} target="_blank" rel="noreferrer">
+                              <Button size="small">Release 页面</Button>
+                            </a>
+                          )
+                        }
+                      />
+                      {updateInfo.download_url && !downloadedInstaller && (
+                        <Button
+                          type="primary"
+                          block
+                          icon={<DownloadOutlined />}
+                          loading={downloadingUpdate}
+                          onClick={handleDownloadUpdate}
+                        >
+                          自动下载最新版安装包
+                        </Button>
+                      )}
+                      {downloadedInstaller && (
+                        <Alert
+                          type="success"
+                          showIcon
+                          message={`已保存至：${downloadedInstaller.saved_path}`}
+                          action={
+                            <Button type="primary" size="small" onClick={handleLaunchInstaller}>
+                              立即安装
+                            </Button>
+                          }
+                        />
+                      )}
+                    </Space>
                   ) : (
                     <Alert type="success" showIcon message="当前已是最新版本" />
                   )}

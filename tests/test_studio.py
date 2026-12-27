@@ -16,7 +16,11 @@ from openscholar_mcp.studio.app import app
 from openscholar_mcp.studio.llm_client import LLMConfig, ToolDefinition, run_agent_turn
 from openscholar_mcp.studio.logo_fetcher import fetch_university_logo
 from openscholar_mcp.studio.tool_runner import get_studio_tools
-from openscholar_mcp.studio.updater import check_for_updates, parse_semver
+from openscholar_mcp.studio.updater import (
+    check_for_updates,
+    download_latest_installer,
+    parse_semver,
+)
 
 
 def test_studio_tools_schema_non_empty() -> None:
@@ -198,16 +202,46 @@ async def test_fetch_university_logo_from_mock_site(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_check_for_updates_detects_newer_tag() -> None:
+async def test_check_for_updates_detects_newer_tag(tmp_path: Path) -> None:
     assert parse_semver("v0.2.1") == (0, 2, 1)
     assert parse_semver("invalid") is None
 
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=[{"name": "v0.1.0"}, {"name": "v0.2.0"}])
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/releases/latest"):
+            return httpx.Response(
+                200,
+                json={
+                    "tag_name": "v0.2.0",
+                    "html_url": "https://github.com/miraclewt/openscholar/releases/tag/v0.2.0",
+                    "assets": [
+                        {
+                            "name": "OpenScholarStudio.exe",
+                            "browser_download_url": "https://github.com/miraclewt/openscholar/releases/download/v0.2.0/OpenScholarStudio.exe",
+                            "size": 1024,
+                        },
+                        {
+                            "name": "OpenScholarStudio-Setup-0.2.0.exe",
+                            "browser_download_url": "https://github.com/miraclewt/openscholar/releases/download/v0.2.0/OpenScholarStudio-Setup-0.2.0.exe",
+                            "size": 2048,
+                        },
+                    ],
+                },
+            )
+        if request.url.path.endswith("Setup-0.2.0.exe"):
+            return httpx.Response(200, content=b"MZ" + b"\x00" * 2048)
+        return httpx.Response(404)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        res = await check_for_updates(current_version="0.1.0", http_client=client)
+        res = await check_for_updates(current_version="0.1.1", http_client=client)
+        assert res["has_update"] is True
+        assert res["latest_tag"] == "v0.2.0"
+        assert res["asset_name"] == "OpenScholarStudio-Setup-0.2.0.exe"
 
-    assert res["has_update"] is True
-    assert res["latest_tag"] == "v0.2.0"
-    assert res["latest_version"] == "0.2.0"
+        dl = await download_latest_installer(
+            res["download_url"],
+            filename=res["asset_name"],
+            dest_dir=tmp_path,
+            http_client=client,
+        )
+        assert Path(dl["saved_path"]).is_file()
+        assert dl["size_bytes"] == 2050
