@@ -55,7 +55,7 @@ class InstitutionProfile(BaseModel):
     department: str | None = None
     motto: str | None = "自强不息 · 厚德载物"
     logo_path: str | None = None
-    show_logo_placeholder: bool = True
+    show_logo_placeholder: bool = False
     primary_color: str = "#660874"
     presenter: str | None = None
     advisor: str | None = None
@@ -1551,8 +1551,13 @@ class PPTMasterBridge:
                     )
 
             logo_path = inst.logo_path
-            if logo_path is None and inst.university == "清华大学" and _DEFAULT_EMBLEM_PATH.is_file():
+            if (
+                logo_path == "bundled:tsinghua"
+                or (logo_path is None and inst.university == "清华大学")
+            ) and _DEFAULT_EMBLEM_PATH.is_file():
                 logo_path = str(_DEFAULT_EMBLEM_PATH)
+            elif not logo_path:
+                logo_path = None
             logo_asset = _stage_logo_asset(logo_path, work_dir)
             progress_steps = _build_progress_steps(slides)
 

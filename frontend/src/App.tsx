@@ -3,7 +3,6 @@ import {
   BookOutlined,
   CheckCircleOutlined,
   ClearOutlined,
-  CloudDownloadOutlined,
   CompassOutlined,
   CopyOutlined,
   DeleteOutlined,
@@ -150,9 +149,7 @@ export default function App() {
     }
     return DEFAULT_INSTITUTION;
   });
-  const [logoUrlInput, setLogoUrlInput] = useState("");
   const [logoPreviewUrl, setLogoPreviewUrl] = useState<string | null>(null);
-  const [fetchingLogo, setFetchingLogo] = useState(false);
   const [pptReady, setPptReady] = useState<boolean>(true);
 
   // Sessions & Evidence Basket
@@ -389,13 +386,16 @@ export default function App() {
     if (!found) return;
     setInstitution((prev) => ({
       ...prev,
-      university: found.university,
+      university: found.id === "generic" ? "" : found.university,
       university_en: found.university_en,
       primary_color: found.primary_color,
       motto: found.motto,
-      logo_path: found.logo_path,
+      logo_path: found.logo_path || "",
     }));
-    msgApi.success(`已切换默认高校为：${found.university}`);
+    if (!found.logo_path) {
+      setLogoPreviewUrl(null);
+    }
+    msgApi.success(found.id === "generic" ? "已切换为通用高校模板，请填写学校名称与校训" : `已切换默认高校为：${found.university}`);
   };
 
   const handleTestLlm = async () => {
@@ -413,34 +413,6 @@ export default function App() {
       msgApi.error(String(e));
     } finally {
       setTestingLlm(false);
-    }
-  };
-
-  const handleFetchLogo = async () => {
-    const query = (logoUrlInput || institution.university).trim();
-    if (!query) {
-      msgApi.warning("请先填写学校名称或官网 URL");
-      return;
-    }
-    setFetchingLogo(true);
-    try {
-      const res = await fetch("/api/fetch-logo", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ university: institution.university, url: logoUrlInput.trim() || undefined }),
-      });
-      const data = await res.json();
-      if (res.ok && data.logo_path) {
-        setInstitution((prev) => ({ ...prev, logo_path: data.logo_path }));
-        setLogoPreviewUrl(data.preview_url || null);
-        msgApi.success(`已抓取官网校徽 (${data.width}×${data.height})`);
-      } else {
-        msgApi.error(data.error || "抓取校徽失败");
-      }
-    } catch (e) {
-      msgApi.error(`抓取失败: ${String(e)}`);
-    } finally {
-      setFetchingLogo(false);
     }
   };
 
@@ -1200,17 +1172,23 @@ export default function App() {
               children: (
                 <Space direction="vertical" style={{ width: "100%" }} size={12}>
                   <div>
-                    <Text type="secondary" style={{ fontSize: 12 }}>快速高校预设（适用于任意高校）</Text>
+                    <Text type="secondary" style={{ fontSize: 12 }}>高校预设（支持全部 985 / 顶尖 211 或通用模板）</Text>
                     <Select
+                      showSearch
+                      optionFilterProp="label"
                       style={{ width: "100%", marginTop: 4 }}
-                      placeholder="选择高校预设或自定义"
+                      placeholder="搜索或选择高校预设 / 通用高校模板"
                       onChange={handleUniversityPreset}
-                      options={presets.map((p) => ({ value: p.id, label: `${p.university} (${p.primary_color})` }))}
+                      options={presets.map((p) => ({ value: p.id, label: p.university }))}
                     />
                   </div>
                   <div>
                     <Text type="secondary" style={{ fontSize: 12 }}>学校名称</Text>
-                    <Input value={institution.university} onChange={(e) => setInstitution({ ...institution, university: e.target.value })} />
+                    <Input
+                      placeholder="输入任意大学名称（如：山东大学）"
+                      value={institution.university}
+                      onChange={(e) => setInstitution({ ...institution, university: e.target.value })}
+                    />
                   </div>
                   <div style={{ display: "flex", gap: 12 }}>
                     <div style={{ flex: 1 }}>
@@ -1238,18 +1216,10 @@ export default function App() {
                     <Input placeholder="指导教师" value={institution.advisor} onChange={(e) => setInstitution({ ...institution, advisor: e.target.value })} />
                   </div>
                   <div>
-                    <Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 4 }}>自动抓取学校官网校徽（或手动上传）</Text>
-                    <Space.Compact style={{ width: "100%", marginBottom: 8 }}>
-                      <Input
-                        placeholder="留空按校名匹配，或填官网 URL"
-                        value={logoUrlInput}
-                        onChange={(e) => setLogoUrlInput(e.target.value)}
-                      />
-                      <Button type="primary" icon={<CloudDownloadOutlined />} loading={fetchingLogo} onClick={handleFetchLogo}>
-                        抓取官网
-                      </Button>
-                    </Space.Compact>
-                    <Space align="center">
+                    <Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 4 }}>
+                      校徽图片（可选，未上传则 PPT 中不显示校徽）
+                    </Text>
+                    <Space align="center" wrap>
                       <Upload
                         accept=".png,.jpg,.jpeg,.webp"
                         showUploadList={false}
@@ -1272,8 +1242,20 @@ export default function App() {
                           }
                         }}
                       >
-                        <Button icon={<UploadOutlined />}>手动上传图片</Button>
+                        <Button icon={<UploadOutlined />}>上传校徽图片</Button>
                       </Upload>
+                      {institution.logo_path && (
+                        <Button
+                          size="small"
+                          onClick={() => {
+                            setInstitution((prev) => ({ ...prev, logo_path: "" }));
+                            setLogoPreviewUrl(null);
+                            msgApi.info("已清除校徽，导出 PPT 将不显示校徽");
+                          }}
+                        >
+                          清除校徽
+                        </Button>
+                      )}
                       {logoPreviewUrl && (
                         <img
                           src={logoPreviewUrl}
