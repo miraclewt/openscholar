@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import html
+import io
 import json
 import re
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
@@ -1323,6 +1327,48 @@ def default_institution_from_settings(settings: Settings) -> InstitutionProfile:
     )
 
 
+_IN_PROCESS_SCRIPT_LOCK = threading.Lock()
+
+
+def _run_script_in_process(script: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    """Execute a ppt-master CLI script inside the current Python interpreter (frozen EXE safe)."""
+    scripts_dir = str(script.parent)
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    returncode = 0
+    with _IN_PROCESS_SCRIPT_LOCK:
+        old_argv = sys.argv
+        old_path = list(sys.path)
+        try:
+            sys.argv = [str(script), *args]
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                try:
+                    runpy.run_path(str(script), run_name="__main__")
+                except SystemExit as exc:
+                    code = exc.code
+                    if code is None:
+                        returncode = 0
+                    elif isinstance(code, int):
+                        returncode = code
+                    else:
+                        stderr_buf.write(f"{code}\n")
+                        returncode = 1
+                except Exception as exc:  # noqa: BLE001
+                    stderr_buf.write(f"{type(exc).__name__}: {exc}\n")
+                    returncode = 1
+        finally:
+            sys.argv = old_argv
+            sys.path[:] = old_path
+    return subprocess.CompletedProcess(
+        args=[str(script), *args],
+        returncode=returncode,
+        stdout=stdout_buf.getvalue(),
+        stderr=stderr_buf.getvalue(),
+    )
+
+
 class PPTMasterBridge:
     """Orchestrates restrained template-based SVG generation and zero-clutter PPTX compilation."""
 
@@ -1378,14 +1424,17 @@ class PPTMasterBridge:
 
     def _run_script(self, script_name: str, args: list[str], label: str) -> subprocess.CompletedProcess[str]:
         script = self._scripts_dir() / script_name
-        proc = subprocess.run(
-            [sys.executable, str(script), *args],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
+        if getattr(sys, "frozen", False):
+            proc = _run_script_in_process(script, args)
+        else:
+            proc = subprocess.run(
+                [sys.executable, str(script), *args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
         if proc.returncode != 0:
             raise RuntimeError(
                 f"ppt-master {label} failed (exit {proc.returncode}):\n"

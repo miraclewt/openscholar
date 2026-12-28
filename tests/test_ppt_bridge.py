@@ -259,3 +259,22 @@ def test_build_pptx_with_real_logo_toc_closing_and_native_table(tmp_path: Path) 
     assert len(prs.slide_masters) >= 1
     assert "封面备注" in prs.slides[0].notes_slide.notes_text_frame.text
     assert "结尾备注" in prs.slides[3].notes_slide.notes_text_frame.text
+
+
+def test_build_pptx_frozen_in_process_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    settings = Settings()
+    if settings.resolve_ppt_master_dir() is None:
+        pytest.skip("engines/ppt-master not installed")
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    bridge = PPTMasterBridge(settings)
+    out_pptx = tmp_path / "frozen_report.pptx"
+    slides = [
+        SlideSpec(layout="cover", title="Frozen Test", subtitle="In-process runner"),
+        SlideSpec(layout="closing", title="Thank You"),
+    ]
+    result = bridge.build_pptx(slides=slides, output_path=out_pptx, include_notes=False)
+    assert out_pptx.is_file()
+    assert result["slide_count"] == 2

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -62,9 +64,12 @@ async def check_for_updates(
 
     owns_client = http_client is None
     client = http_client or httpx.AsyncClient(
-        timeout=httpx.Timeout(8.0, connect=5.0),
+        timeout=httpx.Timeout(10.0, connect=6.0),
         follow_redirects=True,
-        headers={"Accept": "application/vnd.github+json"},
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"OpenScholarStudio/{current_version}",
+        },
     )
     try:
         resp = await client.get(latest_release_url)
@@ -88,6 +93,33 @@ async def check_for_updates(
                     "asset_name": asset_name,
                     "asset_size": asset_size,
                 }
+
+        # Fallback: follow github.com/<repo>/releases/latest redirect (avoids API 403/429 rate limits)
+        try:
+            web_resp = await client.get(
+                f"https://github.com/{repo_slug}/releases/latest",
+                follow_redirects=False,
+            )
+            loc = web_resp.headers.get("location") or ""
+            m = re.search(r"/releases/tag/([^/?#]+)", loc)
+            if m:
+                tag_name = m.group(1).strip()
+                parsed = parse_semver(tag_name)
+                if parsed is not None:
+                    latest_ver = f"{parsed[0]}.{parsed[1]}.{parsed[2]}"
+                    setup_name = f"OpenScholarStudio-Setup-{latest_ver}.exe"
+                    return {
+                        "current_version": current_version,
+                        "latest_tag": tag_name,
+                        "latest_version": latest_ver,
+                        "has_update": parsed > cur_tuple,
+                        "release_url": f"https://github.com/{repo_slug}/releases/tag/{tag_name}",
+                        "download_url": f"https://github.com/{repo_slug}/releases/download/{tag_name}/{setup_name}",
+                        "asset_name": setup_name,
+                        "asset_size": None,
+                    }
+        except Exception:  # noqa: BLE001
+            pass
 
         # Fallback to /tags (e.g. if tags exist without a formal Release)
         t_resp = await client.get(tags_url)
@@ -160,15 +192,24 @@ def default_update_download_dir() -> Path:
     return (Path.home() / "Documents" / "OpenScholarStudio" / "updates").resolve()
 
 
+def _is_allowed_github_download_url(url: str) -> bool:
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    return host == "github.com" or host.endswith(".githubusercontent.com")
+
+
 async def download_latest_installer(
     download_url: str,
     filename: str | None = None,
     dest_dir: Path | None = None,
+    expected_size: int | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
-    """Download the latest GitHub Release .exe asset to local disk."""
+    """Download the latest GitHub Release .exe asset to local disk atomically."""
     url = (download_url or "").strip()
-    if not url.startswith(("https://github.com/", "https://objects.githubusercontent.com/")):
+    if not _is_allowed_github_download_url(url):
         raise ValueError("仅支持从 GitHub 官方 Release 地址下载更新包。")
 
     safe_name = Path(filename or url.rsplit("/", 1)[-1] or "OpenScholarStudio-Setup.exe").name
@@ -178,27 +219,43 @@ async def download_latest_installer(
     target_dir = (dest_dir or default_update_download_dir()).resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
     dest = (target_dir / safe_name).resolve()
+    part_path = dest.with_suffix(".exe.part")
 
     owns_client = http_client is None
     client = http_client or httpx.AsyncClient(
-        timeout=httpx.Timeout(180.0, connect=15.0),
+        timeout=httpx.Timeout(120.0, connect=15.0),
         follow_redirects=True,
+        headers={"User-Agent": f"OpenScholarStudio/{__version__}"},
     )
     try:
-        async with client.stream("GET", url) as resp:
-            resp.raise_for_status()
-            with dest.open("wb") as fh:
-                async for chunk in resp.aiter_bytes(chunk_size=65536):
-                    if chunk:
-                        fh.write(chunk)
-        size_bytes = dest.stat().st_size
-        if size_bytes < 1024:
-            raise RuntimeError("下载的安装包异常偏小，请前往 GitHub Releases 手动下载。")
-        return {
-            "saved_path": str(dest),
-            "filename": dest.name,
-            "size_bytes": size_bytes,
-        }
+        last_exc: Exception | None = None
+        for _attempt in range(2):
+            try:
+                if part_path.exists():
+                    part_path.unlink(missing_ok=True)
+                async with client.stream("GET", url) as resp:
+                    resp.raise_for_status()
+                    with part_path.open("wb") as fh:
+                        async for chunk in resp.aiter_bytes(chunk_size=65536):
+                            if chunk:
+                                fh.write(chunk)
+                size_bytes = part_path.stat().st_size
+                if size_bytes < 1024:
+                    raise RuntimeError("下载的安装包异常偏小，请前往 GitHub Releases 手动下载。")
+                if expected_size and expected_size > 1024 and size_bytes != expected_size:
+                    raise RuntimeError(
+                        f"下载文件大小不完整（{size_bytes} / {expected_size} 字节），请重试或前往 GitHub Releases 手动下载。"
+                    )
+                os.replace(part_path, dest)
+                return {
+                    "saved_path": str(dest),
+                    "filename": dest.name,
+                    "size_bytes": size_bytes,
+                }
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                part_path.unlink(missing_ok=True)
+        raise RuntimeError(f"下载更新失败：{last_exc}") from last_exc
     finally:
         if owns_client:
             await client.aclose()

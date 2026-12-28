@@ -349,3 +349,51 @@ async def test_studio_search_papers_quality_ranking_and_abstract_prefetch(monkey
     assert res["papers"][0]["doi"] == "10.1000/top"
     assert res["papers"][0]["cas_tier"] == "中科院1区 Top"
     assert res["papers"][0]["abstract"] == "Full verified abstract."
+
+
+@pytest.mark.asyncio
+async def test_fetch_university_logo_resolves_sdu_and_openalex_fallback(tmp_path: Path) -> None:
+    from openscholar_mcp.studio.logo_fetcher import _resolve_target_urls, fetch_university_logo
+
+    assert "https://www.sdu.edu.cn/" in _resolve_target_urls("山东大学")
+
+    png_bytes = io.BytesIO()
+    Image.new("RGBA", (96, 96), (15, 76, 129, 255)).save(png_bytes, format="PNG")
+    raw_png = png_bytes.getvalue()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "api.openalex.org/institutions" in str(request.url):
+            return httpx.Response(200, json={"results": [{"homepage_url": "https://www.customu.edu.cn/"}]})
+        if request.url.host == "www.customu.edu.cn" and request.url.path == "/":
+            return httpx.Response(200, text='<img class="logo" src="/assets/logo.png">')
+        if str(request.url).endswith("/assets/logo.png"):
+            return httpx.Response(200, content=raw_png, headers={"content-type": "image/png"})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        res = await fetch_university_logo("某自定义大学", tmp_path, http_client=client)
+        assert Path(res["logo_path"]).is_file()
+        assert res["width"] == 96
+
+
+def test_save_pptx_to_custom_path(tmp_path: Path) -> None:
+    from openscholar_mcp.studio.app import EXPORTS_DIR
+
+    EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    src = EXPORTS_DIR / "_test_save_as_src.pptx"
+    src.write_bytes(b"PK\x03\x04dummy-pptx")
+    try:
+        client = TestClient(app)
+        custom_dest = tmp_path / "custom_dir" / "my_deck"
+        resp = client.post(
+            "/api/save-pptx",
+            json={"filename": src.name, "target_path": str(custom_dest)},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is True
+        saved = Path(data["saved_path"])
+        assert saved.name == "my_deck.pptx"
+        assert saved.read_bytes() == b"PK\x03\x04dummy-pptx"
+    finally:
+        src.unlink(missing_ok=True)

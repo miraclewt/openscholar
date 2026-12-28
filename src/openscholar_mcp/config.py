@@ -50,6 +50,8 @@ class Settings(BaseSettings):
         meipass = getattr(sys, "_MEIPASS", None)
         if meipass:
             candidates.append(Path(meipass) / "engines" / "ppt-master")
+        if getattr(sys, "frozen", False):
+            candidates.append(Path(sys.executable).resolve().parent / "engines" / "ppt-master")
         candidates.append(Path.cwd() / "engines" / "ppt-master")
         repo_root = Path(__file__).resolve().parents[2]
         candidates.append(repo_root / "engines" / "ppt-master")

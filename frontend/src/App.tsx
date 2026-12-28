@@ -205,6 +205,7 @@ export default function App() {
     filename: string;
     size_bytes: number;
   } | null>(null);
+  const [restartPromptOpen, setRestartPromptOpen] = useState(false);
 
   const settingsLoadedRef = useRef(false);
   const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0];
@@ -286,13 +287,14 @@ export default function App() {
         body: JSON.stringify({
           download_url: updateInfo?.download_url,
           asset_name: updateInfo?.asset_name,
+          asset_size: updateInfo?.asset_size,
         }),
       });
       const data = await res.json();
       if (res.ok && data.saved_path) {
         setDownloadedInstaller(data);
-        msgApi.success(`已下载安装包：${data.filename}，正在启动安装...`);
-        await handleLaunchInstaller(data.saved_path);
+        setRestartPromptOpen(true);
+        msgApi.success(`已下载安装包：${data.filename}`);
       } else {
         msgApi.error(data.error || "下载更新失败");
       }
@@ -1365,10 +1367,10 @@ export default function App() {
                         <Alert
                           type="success"
                           showIcon
-                          message={`已保存至：${downloadedInstaller.saved_path}`}
+                          message={`已保存至：${downloadedInstaller.saved_path}，请重启以完成更新`}
                           action={
                             <Button type="primary" size="small" onClick={() => handleLaunchInstaller()}>
-                              立即安装
+                              立即重启更新
                             </Button>
                           }
                         />
@@ -1430,12 +1432,57 @@ export default function App() {
               icon={<CheckCircleOutlined />}
               message={`生成成功：${lastPptxResult.filename}（${lastPptxResult.slide_count} 页）`}
               action={
-                <a href={lastPptxResult.download_url} download>
-                  <Button type="primary" size="small" icon={<DownloadOutlined />}>下载</Button>
-                </a>
+                <Space size={6}>
+                  <Button
+                    size="small"
+                    onClick={async () => {
+                      const r = await fetch("/api/save-pptx", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ filename: lastPptxResult.filename }),
+                      });
+                      const d = await r.json();
+                      if (d.ok && d.saved_path) {
+                        msgApi.success(`已保存至：${d.saved_path}`);
+                      } else if (d.fallback_download) {
+                        const a = document.createElement("a");
+                        a.href = lastPptxResult.download_url;
+                        a.download = lastPptxResult.filename;
+                        a.click();
+                      } else if (!d.cancelled && d.error) {
+                        msgApi.error(d.error);
+                      }
+                    }}
+                  >
+                    另存为...
+                  </Button>
+                  <a href={lastPptxResult.download_url} download>
+                    <Button type="primary" size="small" icon={<DownloadOutlined />}>下载</Button>
+                  </a>
+                </Space>
               }
             />
           )}
+        </Space>
+      </Modal>
+
+      <Modal
+        title="新版本安装包已下载"
+        open={restartPromptOpen}
+        onCancel={() => setRestartPromptOpen(false)}
+        okText="立即重启更新"
+        cancelText="稍后手动安装"
+        onOk={async () => {
+          setRestartPromptOpen(false);
+          await handleLaunchInstaller(downloadedInstaller?.saved_path);
+        }}
+      >
+        <Space direction="vertical" size={6}>
+          <Text>安装包已保存至：</Text>
+          <Text code copyable>{downloadedInstaller?.saved_path}</Text>
+          <Text type="secondary" style={{ fontSize: 12.5 }}>
+            点击“立即重启更新”将自动关闭当前程序并启动安装向导。
+          </Text>
         </Space>
       </Modal>
 

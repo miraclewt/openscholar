@@ -12,9 +12,9 @@ datas = [
     (str(SRC / "openscholar_mcp" / "assets"), "openscholar_mcp/assets"),
 ]
 
-ppt_master = ROOT / "engines" / "ppt-master"
-if ppt_master.is_dir():
-    datas.append((str(ppt_master), "engines/ppt-master"))
+ppt_master_skill = ROOT / "engines" / "ppt-master" / "skills" / "ppt-master"
+if ppt_master_skill.is_dir():
+    datas.append((str(ppt_master_skill), "engines/ppt-master/skills/ppt-master"))
 
 hiddenimports = (
     collect_submodules("uvicorn")

@@ -15,6 +15,10 @@ Pop-Location
 
 Write-Host "==> 2. Building standalone OpenScholarStudio.exe with PyInstaller..."
 Push-Location $Root
+$PptScript = Join-Path $Root "engines\ppt-master\skills\ppt-master\scripts\svg_to_pptx.py"
+if (-not (Test-Path $PptScript)) {
+    throw "ppt-master engine missing at $PptScript. Run: git clone --depth 1 https://github.com/hugohe3/ppt-master.git engines/ppt-master"
+}
 uv run --no-sync pyinstaller --clean --noconfirm packaging/openscholar_studio.spec
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
 

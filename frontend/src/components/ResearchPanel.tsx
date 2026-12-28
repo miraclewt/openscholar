@@ -361,7 +361,7 @@ export default function ResearchPanel({ llmCfg, institution, onOpenSettings }: R
                     onChange={(v) => setMode(v as ResearchMode)}
                     options={[
                       { label: "快速（30–50 篇）", value: "fast" },
-                      { label: "深度（100–150 篇）", value: "deep" },
+                      { label: "深度（50–100 篇）", value: "deep" },
                     ]}
                   />
                   <Space>
@@ -704,9 +704,34 @@ export default function ResearchPanel({ llmCfg, institution, onOpenSettings }: R
               icon={<CheckCircleOutlined />}
               message={`已生成 ${lastPptx.filename}（${lastPptx.slide_count} 页）`}
               action={
-                <a href={lastPptx.download_url} download>
-                  <Button type="primary" size="small" icon={<DownloadOutlined />}>下载</Button>
-                </a>
+                <Space size={6}>
+                  <Button
+                    size="small"
+                    onClick={async () => {
+                      const r = await fetch("/api/save-pptx", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ filename: lastPptx.filename }),
+                      });
+                      const d = await r.json();
+                      if (d.ok && d.saved_path) {
+                        msgApi.success(`已保存至：${d.saved_path}`);
+                      } else if (d.fallback_download) {
+                        const a = document.createElement("a");
+                        a.href = lastPptx.download_url;
+                        a.download = lastPptx.filename;
+                        a.click();
+                      } else if (!d.cancelled && d.error) {
+                        msgApi.error(d.error);
+                      }
+                    }}
+                  >
+                    另存为...
+                  </Button>
+                  <a href={lastPptx.download_url} download>
+                    <Button type="primary" size="small" icon={<DownloadOutlined />}>下载</Button>
+                  </a>
+                </Space>
               }
             />
           )}

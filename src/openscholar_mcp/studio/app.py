@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -353,6 +354,47 @@ async def download_pptx(request: Request) -> FileResponse | JSONResponse:
     )
 
 
+async def api_save_pptx(request: Request) -> JSONResponse:
+    """Copy a generated PPTX in EXPORTS_DIR to a user-chosen path (native Save As dialog in desktop)."""
+    body = await request.json()
+    filename = Path(str(body.get("filename") or "")).name
+    if not filename:
+        return JSONResponse({"error": "缺少文件名"}, status_code=400)
+    src = (EXPORTS_DIR / filename).resolve()
+    if not src.is_file() or src.parent != EXPORTS_DIR:
+        return JSONResponse({"error": "未找到对应的 PPTX 文件"}, status_code=404)
+
+    raw_target = (body.get("target_path") or "").strip()
+    if not raw_target:
+        try:
+            import webview
+
+            if webview.windows:
+                default_dir = Path.home() / "Desktop"
+                if not default_dir.is_dir():
+                    default_dir = Path.home()
+                picked = webview.windows[0].create_file_dialog(
+                    webview.SAVE_DIALOG,
+                    directory=str(default_dir),
+                    save_filename=filename,
+                    file_types=("PowerPoint (*.pptx)", "All files (*.*)"),
+                )
+                if not picked:
+                    return JSONResponse({"ok": False, "cancelled": True})
+                raw_target = str(picked[0] if isinstance(picked, (list, tuple)) else picked)
+            else:
+                return JSONResponse({"ok": False, "fallback_download": True})
+        except Exception:  # noqa: BLE001
+            return JSONResponse({"ok": False, "fallback_download": True})
+
+    dest = Path(raw_target).expanduser().resolve()
+    if dest.suffix.lower() != ".pptx":
+        dest = dest.with_suffix(".pptx")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dest)
+    return JSONResponse({"ok": True, "saved_path": str(dest), "filename": dest.name})
+
+
 async def research_plan(request: Request) -> JSONResponse:
     body = await request.json()
     topic = (body.get("topic") or "").strip()
@@ -483,14 +525,20 @@ async def api_download_update(request: Request) -> JSONResponse:
     body = await request.json()
     dl_url = (body.get("download_url") or "").strip()
     filename = (body.get("asset_name") or body.get("filename") or "").strip() or None
+    expected_size = body.get("asset_size")
     if not dl_url:
         latest = await check_for_updates(current_version=__version__)
         dl_url = str(latest.get("download_url") or "")
         filename = filename or latest.get("asset_name")
+        expected_size = expected_size or latest.get("asset_size")
     if not dl_url:
         return JSONResponse({"error": "当前 Release 暂未附带 .exe 安装包，请前往 GitHub Releases 下载"}, status_code=400)
     try:
-        res = await download_latest_installer(dl_url, filename=filename)
+        res = await download_latest_installer(
+            dl_url,
+            filename=filename,
+            expected_size=int(expected_size) if expected_size else None,
+        )
         return JSONResponse(res)
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"error": str(exc)}, status_code=400)
@@ -506,12 +554,10 @@ async def api_launch_installer(request: Request) -> JSONResponse:
     if not target.is_file() or target.parent != allowed_dir or target.suffix.lower() != ".exe":
         return JSONResponse({"error": "非法的安装包路径"}, status_code=400)
     try:
-        popen_kwargs: dict[str, Any] = {"close_fds": True}
-        if os.name == "nt":
-            popen_kwargs["creationflags"] = (
-                subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-            )
-        subprocess.Popen([str(target)], **popen_kwargs)
+        if os.name == "nt" and hasattr(os, "startfile"):
+            os.startfile(str(target))  # noqa: S606
+        else:
+            subprocess.Popen([str(target)], close_fds=True)
         if getattr(sys, "frozen", False):
             threading.Timer(0.6, lambda: os._exit(0)).start()
         return JSONResponse({"ok": True, "launched": str(target), "restarting": True})
@@ -570,6 +616,7 @@ def create_app() -> Starlette:
         Route("/api/search", api_search, methods=["POST"]),
         Route("/api/export-citations", api_export_citations, methods=["POST"]),
         Route("/api/generate-pptx", api_generate_pptx, methods=["POST"]),
+        Route("/api/save-pptx", api_save_pptx, methods=["POST"]),
         Route("/api/upload-logo", upload_logo, methods=["POST"]),
         Route("/api/fetch-logo", fetch_logo, methods=["POST"]),
         Route("/api/logo-preview/{filename:str}", logo_preview, methods=["GET"]),

@@ -352,9 +352,9 @@ async def execute_research_map(
         yield {"type": "done", "data": {}}
         return
 
-    per_query_limit = 12 if run.mode == "fast" else 22
-    seed_limit = 6 if run.mode == "fast" else 12
-    papers_per_branch = 4 if run.mode == "fast" else 5
+    per_query_limit = 15 if run.mode == "fast" else 25
+    seed_limit = 8 if run.mode == "fast" else 12
+    papers_per_branch = 8 if run.mode == "fast" else 18
     run.warnings = []
 
     try:
