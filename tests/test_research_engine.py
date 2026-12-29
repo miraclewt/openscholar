@@ -10,12 +10,23 @@ import httpx
 import pytest
 from starlette.testclient import TestClient
 
+from openscholar_mcp.config import Settings
 from openscholar_mcp.core.journal_tags import JournalTagMatcher, parse_cas_tier
 from openscholar_mcp.core.models import PaperSummary, SearchResponse
+from openscholar_mcp.studio import research_engine as research_engine_mod
+from openscholar_mcp.studio import tool_runner
 from openscholar_mcp.studio.app import app, set_run_store
 from openscholar_mcp.studio.llm_client import LLMConfig
 from openscholar_mcp.studio.research_engine import (
+    LandscapeMap,
+    MapBranch,
+    MapPaperNode,
+    ResearchRun,
     ResearchRunStore,
+    _format_ppt_reference,
+    _paginate_references,
+    _visual_width_units,
+    deliver_from_run,
     execute_research_map,
     plan_research_run,
     score_paper_quality,
@@ -213,3 +224,230 @@ def test_research_api_endpoints_and_cas_upload(tmp_path: Path, monkeypatch: pyte
     assert r_up.json()["count"] >= 100
 
     set_run_store(None)
+
+
+def _make_long_english_research_run() -> ResearchRun:
+    topic = (
+        "Multiscale Thermal Runaway Mechanisms, Physics-Informed Early Warning, "
+        "and Interfacial Stability in Next-Generation Solid-State Lithium-Ion Batteries"
+    )
+    branch_defs = [
+        (
+            "b1",
+            "Electrochemical-Thermal-Mechanical Coupled Modeling and Multiphysics Simulation",
+            "待解决：跨尺度电化学-热-力耦合建模在极端低温快充及高倍率老化工况下的参数辨识与在线泛化能力仍严重不足",
+        ),
+        (
+            "b2",
+            "Physics-Informed Machine Learning and Deep Neural Networks for Thermal Runaway Warning",
+            "待解决：物理信息神经网络在跨化学体系迁移、极早期微短路特征提取及实车低算力边缘端实时部署方面缺乏统一公开基准",
+        ),
+        (
+            "b3",
+            "Solid-State Electrolyte Interfacial Stability and Dendrite Suppression Mechanisms",
+            "待解决：硫化物固态电解质与高镍正极/锂金属负极界面副反应演化机制及长循环体积膨胀应力调控尚缺乏原位定量表征",
+        ),
+        (
+            "b4",
+            "Standardized Abuse Testing Benchmarks and Safety Mitigation Engineering Strategies",
+            "待解决：模组级热失控蔓延阻隔材料在轻量化约束下的多工况安全验证与全生命周期可靠性评估体系尚未形成行业标准",
+        ),
+    ]
+    branches: list[MapBranch] = []
+    idx = 1
+    for bid, bname, gnote in branch_defs:
+        count = 2 if idx <= 4 else 1
+        papers: list[MapPaperNode] = []
+        for _ in range(count):
+            doi = f"10.1038/s41560-025-{idx:05d}-x"
+            papers.append(
+                MapPaperNode(
+                    id=f"doi:{doi}",
+                    doi=doi,
+                    title=(
+                        "Multiscale Coupled Electrochemical Thermal Mechanical Degradation and Early "
+                        "Thermal Runaway Warning in High-Energy-Density Sulfide All-Solid-State "
+                        f"Lithium Metal Batteries Under Extreme Operating Conditions Part {idx}"
+                    ),
+                    short_title=(
+                        "Multiscale Electrochemical-Thermal-Mechanical Coupled Degradation and "
+                        f"Thermal Runaway Warning Study {idx}"
+                    ),
+                    authors=[f"Christopher Alexander Richardson-{idx}", "Wei Zhang"],
+                    year=2025,
+                    venue="Journal of Power Sources and Electrochemical Energy Storage Engineering Reviews",
+                    cas_tier="中科院1区 Top",
+                    citation_count=128 - idx * 10,
+                    is_open_access=True,
+                    quality_score=95.0 - idx,
+                    branch_id=bid,
+                )
+            )
+            idx += 1
+        branches.append(
+            MapBranch(
+                id=bid,
+                name=bname,
+                query="solid state battery thermal runaway",
+                gap_note=gnote,
+                papers=papers,
+                total_matched=20,
+            )
+        )
+
+    return ResearchRun(
+        run_id="run_long_pptx_test",
+        topic=topic,
+        mode="deep",
+        year_from=2024,
+        year_to=2026,
+        stage="checkpoint_map",
+        landscape_map=LandscapeMap(
+            topic=topic,
+            year_from=2024,
+            year_to=2026,
+            mode="deep",
+            total_candidates=80,
+            branches=branches,
+            links=[],
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_deliver_from_run_pptx_normalizes_and_paginates_slides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = _make_long_english_research_run()
+    captured: dict[str, Any] = {}
+
+    async def fake_execute_studio_tool(
+        name: str,
+        arguments: dict[str, Any],
+        institution_override: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        captured["name"] = name
+        captured["arguments"] = arguments
+        captured["institution_override"] = institution_override
+        slides = arguments["slides"]
+        return {
+            "pptx_path": str(Path("demo_output") / arguments["output_path"]),
+            "download_url": f"/api/download/{Path(arguments['output_path']).name}",
+            "slide_count": len(slides),
+        }
+
+    monkeypatch.setattr(research_engine_mod, "execute_studio_tool", fake_execute_studio_tool)
+
+    res = await deliver_from_run(
+        run=run,
+        action="pptx",
+        selected_paper_ids=[],
+        institution={"presenter": "Tester"},
+        citation_format="gbt7714",
+        llm_config=None,
+        aggregator=_FakeAggregator(),  # type: ignore[arg-type]
+        filename="research_landscape_report.pptx",
+    )
+
+    assert captured["name"] == "generate_meeting_pptx"
+    slides: list[dict[str, Any]] = captured["arguments"]["slides"]
+    layouts = [s["layout"] for s in slides]
+    assert layouts == [
+        "cover",
+        "toc",
+        "pillars",
+        "two_column",
+        "comparison_table",
+        "references",
+        "references",
+        "closing",
+    ]
+    assert res["slide_count"] == len(slides) == 8
+    assert res["download_url"] == "/api/download/research_landscape_report.pptx"
+
+    # Cover, TOC, pillars, and comparison table text are bounded to prevent SVG overflow.
+    cover = slides[0]
+    assert _visual_width_units(cover["title"]) <= 19.0
+    assert cover["title"].endswith("…")
+
+    toc = slides[1]
+    assert all(_visual_width_units(item["title"]) <= 19.0 for item in toc["toc_items"])
+
+    pillars = slides[2]
+    assert pillars["section_label"] == "子方向布局"
+    assert _visual_width_units(pillars["title"]) <= 27.5
+    for card in pillars["cards"]:
+        assert _visual_width_units(card["heading"]) <= 14.5
+        assert len(card["heading"]) <= 22
+        assert _visual_width_units(card["highlight"]) <= 19.0
+
+    table = slides[4]
+    assert len(table["table_rows"]) == 6
+    for row in table["table_rows"]:
+        assert _visual_width_units(row[0]) <= 20.0
+        assert _visual_width_units(row[1]) <= 14.0
+
+    # References are formatted concisely and paginated (<=4 items & bounded chars per slide).
+    ref_slides = [s for s in slides if s["layout"] == "references"]
+    assert len(ref_slides) == 2
+    assert [s["title"] for s in ref_slides] == ["参考文献（1/2）", "参考文献（2/2）"]
+    all_refs: list[str] = []
+    for rs in ref_slides:
+        bullets = rs["bullets"]
+        assert 1 <= len(bullets) <= 4
+        assert sum(len(b) for b in bullets) <= 520
+        all_refs.extend(bullets)
+
+    assert len(all_refs) == 6
+    for idx, ref in enumerate(all_refs, start=1):
+        assert f"DOI:10.1038/s41560-025-{idx:05d}-x" in ref
+        assert "2025" in ref
+        assert "Christopher" in ref
+        assert "Journal of Power" in ref
+
+    # Verify helper edge cases: arXiv ID preservation and char-budget splitting for 4 long refs.
+    arxiv_node = MapPaperNode(
+        id="arxiv:2501.01234",
+        arxiv_id="2501.01234",
+        title="Very Long arXiv Preprint Title on Solid State Electrolyte Interfacial Stability and Dendrite Growth",
+        short_title="Solid State Interfacial Stability",
+        authors=["Alice Researcher"],
+        year=2026,
+        venue="arXiv preprint",
+        branch_id="b1",
+    )
+    arxiv_ref = _format_ppt_reference(arxiv_node)
+    assert "arXiv:2501.01234" in arxiv_ref
+    assert "Alice Researcher" in arxiv_ref
+    assert len(_paginate_references(["A" * 160] * 4, max_per_slide=4, max_chars_per_slide=520)) == 2
+    assert len(_paginate_references(["Short ref."] * 4, max_per_slide=4, max_chars_per_slide=520)) == 1
+
+
+@pytest.mark.asyncio
+async def test_deliver_from_run_pptx_real_engine_generates_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if Settings().resolve_ppt_master_dir() is None:
+        pytest.skip("engines/ppt-master not installed")
+
+    monkeypatch.setattr(tool_runner, "EXPORTS_DIR", tmp_path)
+    run = _make_long_english_research_run()
+    res = await deliver_from_run(
+        run=run,
+        action="pptx",
+        selected_paper_ids=[],
+        institution=None,
+        citation_format="gbt7714",
+        llm_config=None,
+        aggregator=_FakeAggregator(),  # type: ignore[arg-type]
+        filename="research_landscape_report.pptx",
+    )
+
+    assert "error" not in res, res
+    assert res["download_url"] == "/api/download/research_landscape_report.pptx"
+    assert res["slide_count"] == 8
+    assert res["native_table_count"] >= 1
+    out_file = tmp_path / "research_landscape_report.pptx"
+    assert out_file.is_file()
+    assert out_file.stat().st_size > 0

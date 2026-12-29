@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import time
+import unicodedata
 import uuid
 from collections.abc import AsyncIterator
 from datetime import datetime
@@ -588,6 +589,271 @@ async def execute_research_map(
         yield {"type": "done", "data": {}}
 
 
+_PPT_BOUNDARY_CHARS = frozenset(" \t-/·—–:：,，;；、")
+_PPT_STRIP_TRAILING = " \t-/·—–:：,，;；、([（【"
+_PPT_MAX_REFS_PER_SLIDE = 4
+_PPT_MAX_REF_CHARS_PER_SLIDE = 520
+
+
+def _visual_width_units(text: str) -> float:
+    """Estimate single-line visual width in full-width (CJK) character units."""
+    total = 0.0
+    for ch in text:
+        if unicodedata.east_asian_width(ch) in ("W", "F"):
+            total += 1.0
+        elif ch.isspace():
+            total += 0.36
+        elif ch.isupper():
+            total += 0.78
+        elif ch in ".,:;!'|()[]":
+            total += 0.40
+        elif ch.isascii():
+            total += 0.66
+        else:
+            total += 0.85
+    return total
+
+
+def _normalize_ppt_text(
+    text: str | None,
+    max_units: float,
+    *,
+    max_chars: int | None = None,
+    fallback: str = "",
+) -> str:
+    """Normalize text for PPT slot display while keeping scientific meaning intact."""
+    cleaned = " ".join((text or "").split())
+    if not cleaned:
+        return fallback
+    if _visual_width_units(cleaned) <= max_units and (max_chars is None or len(cleaned) <= max_chars):
+        return cleaned
+
+    ellipsis = "…"
+    target_units = max(1.0, max_units - _visual_width_units(ellipsis))
+    target_chars = (max_chars - 1) if max_chars is not None else None
+
+    acc_units = 0.0
+    cut = 0
+    last_boundary = 0
+    for idx, ch in enumerate(cleaned):
+        ch_units = _visual_width_units(ch)
+        if acc_units + ch_units > target_units or (target_chars is not None and idx >= target_chars):
+            break
+        acc_units += ch_units
+        cut = idx + 1
+        if ch in _PPT_BOUNDARY_CHARS:
+            last_boundary = idx
+
+    if last_boundary > 0 and _visual_width_units(cleaned[:last_boundary]) >= target_units * 0.60:
+        prefix = cleaned[:last_boundary]
+    else:
+        prefix = cleaned[:cut]
+
+    prefix = prefix.rstrip(_PPT_STRIP_TRAILING)
+    if not prefix:
+        prefix = cleaned[: max(1, cut)]
+    return f"{prefix}{ellipsis}"
+
+
+def _strip_gap_prefix(gap_note: str | None) -> str:
+    cleaned = " ".join((gap_note or "").split())
+    for prefix in ("待解决：", "待解决:"):
+        if cleaned.startswith(prefix):
+            return cleaned[len(prefix) :].strip()
+    return cleaned
+
+
+def _format_ppt_reference(paper: MapPaperNode) -> str:
+    """Format one concise reference preserving first author, venue, year, and DOI/arXiv ID."""
+    first_author = paper.authors[0] if paper.authors else "Unknown"
+    author = _normalize_ppt_text(first_author, 15.0, fallback="Unknown")
+    title = _normalize_ppt_text(paper.title, 38.0, fallback="Untitled")
+    venue = _normalize_ppt_text(paper.venue, 18.0, fallback="-")
+    year = str(paper.year or "-")
+    if paper.doi:
+        ident = f" DOI:{paper.doi.strip()}"
+    elif paper.arxiv_id:
+        ident = f" arXiv:{paper.arxiv_id.strip()}"
+    else:
+        ident = ""
+    return f"{author}. {title}[J]. {venue}, {year}.{ident}".strip()
+
+
+def _paginate_references(
+    refs: list[str],
+    *,
+    max_per_slide: int = _PPT_MAX_REFS_PER_SLIDE,
+    max_chars_per_slide: int = _PPT_MAX_REF_CHARS_PER_SLIDE,
+) -> list[list[str]]:
+    """Split references across slides to prevent dense overflow (<=4 items & bounded chars per slide)."""
+    if not refs:
+        return []
+
+    pages: list[list[str]] = []
+    cur_page: list[str] = []
+    cur_chars = 0
+    for ref in refs:
+        ref_len = len(ref)
+        if cur_page and (len(cur_page) >= max_per_slide or cur_chars + ref_len > max_chars_per_slide):
+            pages.append(cur_page)
+            cur_page = [ref]
+            cur_chars = ref_len
+        else:
+            cur_page.append(ref)
+            cur_chars += ref_len
+    if cur_page:
+        pages.append(cur_page)
+
+    num_pages = len(pages)
+    if num_pages > 1:
+        base, extra = divmod(len(refs), num_pages)
+        balanced: list[list[str]] = []
+        pos = 0
+        for idx in range(num_pages):
+            size = base + (1 if idx < extra else 0)
+            balanced.append(refs[pos : pos + size])
+            pos += size
+        if all(
+            len(chunk) <= max_per_slide
+            and (len(chunk) == 1 or sum(len(r) for r in chunk) <= max_chars_per_slide)
+            for chunk in balanced
+        ):
+            return balanced
+    return pages
+
+
+def _build_research_pptx_slides(
+    run: ResearchRun,
+    pairs: list[tuple[MapBranch, MapPaperNode]],
+    institution: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Assemble capacity-safe SlideSpec dicts for the research landscape PPTX."""
+    by_branch: dict[str, tuple[MapBranch, list[MapPaperNode]]] = {}
+    for br, p in pairs:
+        if br.id not in by_branch:
+            by_branch[br.id] = (br, [])
+        by_branch[br.id][1].append(p)
+
+    branches_list = list(by_branch.values())
+    topic_display = _normalize_ppt_text(run.topic, 19.0, fallback="科研方向文献调研")
+
+    toc_items = [
+        {
+            "num": f"{i + 1:02d}",
+            "title": _normalize_ppt_text(br.name, 19.0, fallback=f"子方向 {i + 1}"),
+            "subtitle": f"纳入 {len(ps)} 篇高质量文献",
+        }
+        for i, (br, ps) in enumerate(branches_list[:4])
+    ]
+    toc_items.append(
+        {
+            "num": f"{len(toc_items) + 1:02d}",
+            "title": "横向对比与研究空白",
+            "subtitle": "三线表矩阵与待解决问题",
+        }
+    )
+
+    pillar_cards = [
+        {
+            "badge": f"{i + 1:02d}",
+            "heading": _normalize_ppt_text(br.name, 14.5, max_chars=22, fallback=f"子方向 {i + 1}"),
+            "body": "；".join(
+                _normalize_ppt_text(p.short_title or p.title, 20.0, fallback="代表文献")
+                for p in ps[:3]
+            ),
+            "highlight": _normalize_ppt_text(br.gap_note, 19.0, fallback="待解决：跨工况验证待完善"),
+        }
+        for i, (br, ps) in enumerate(branches_list[:3])
+    ]
+
+    gap_left = [
+        (
+            f"{_normalize_ppt_text(br.name, 14.5, max_chars=22, fallback='子方向')}："
+            f"代表作 {_normalize_ppt_text(ps[0].short_title or ps[0].title, 20.0, fallback='代表文献')}"
+            f"（{ps[0].year or '-'}）"
+        )
+        for br, ps in branches_list[:3]
+        if ps
+    ]
+    gap_right = [
+        (
+            f"{_normalize_ppt_text(br.name, 14.5, max_chars=22, fallback='子方向')}："
+            f"{_normalize_ppt_text(_strip_gap_prefix(br.gap_note), 28.0, fallback='跨工况验证与公开基准仍待完善')}"
+        )
+        for br, _ in branches_list[:4]
+    ]
+
+    featured_pairs = pairs[:6]
+    table_rows = [
+        [
+            _normalize_ppt_text(p.short_title or p.title, 20.0, fallback="-"),
+            _normalize_ppt_text(p.venue, 14.0, fallback="-"),
+            _normalize_ppt_text(p.cas_tier, 10.0, fallback="-"),
+            str(p.year or "-"),
+            str(p.citation_count if p.citation_count is not None else "-"),
+        ]
+        for _, p in featured_pairs
+    ]
+
+    formatted_refs = [_format_ppt_reference(p) for _, p in featured_pairs]
+    ref_pages = _paginate_references(formatted_refs)
+    if len(ref_pages) <= 1:
+        ref_slides: list[dict[str, Any]] = [
+            {"layout": "references", "title": "参考文献", "bullets": ref_pages[0] if ref_pages else []}
+        ]
+    else:
+        total_ref_pages = len(ref_pages)
+        ref_slides = [
+            {
+                "layout": "references",
+                "title": f"参考文献（{page_idx}/{total_ref_pages}）",
+                "bullets": page_refs,
+            }
+            for page_idx, page_refs in enumerate(ref_pages, start=1)
+        ]
+
+    inst = institution or {}
+    return [
+        {
+            "layout": "cover",
+            "title": topic_display,
+            "subtitle": f"近 {run.year_from}-{run.year_to} 高质量文献调研汇报",
+            "author": inst.get("presenter") or "",
+        },
+        {"layout": "toc", "title": "汇报目录", "toc_items": toc_items},
+        {
+            "layout": "pillars",
+            "title": f"{topic_display} — 子方向布局",
+            "section_label": "子方向布局",
+            "cards": pillar_cards,
+        },
+        {
+            "layout": "two_column",
+            "title": "子方向代表作与待解决问题",
+            "left_title": "近期代表性工作",
+            "left_bullets": gap_left,
+            "right_title": "研究空白（Research Gap）",
+            "right_bullets": gap_right,
+            "right_emphasis": True,
+        },
+        {
+            "layout": "comparison_table",
+            "title": "多文献横向对比矩阵",
+            "table_headers": ["论文", "期刊 / 平台", "中科院分区", "年份", "被引"],
+            "table_rows": table_rows,
+            "column_widths": [3.0, 1.8, 1.3, 0.8, 0.8],
+        },
+        *ref_slides,
+        {
+            "layout": "closing",
+            "title": "致谢与交流",
+            "subtitle": "感谢聆听 · 敬请批评指正",
+            "author": inst.get("presenter") or "",
+            "contact_info": inst.get("contact") or "",
+        },
+    ]
+
+
 def _resolve_selected_nodes(run: ResearchRun, selected_paper_ids: list[str]) -> list[tuple[MapBranch, MapPaperNode]]:
     if run.landscape_map is None:
         return []
@@ -698,80 +964,8 @@ async def deliver_from_run(
         return {"markdown": md, "count": len(pairs)}
 
     # action == "pptx"
-    by_branch: dict[str, tuple[MapBranch, list[MapPaperNode]]] = {}
-    for br, p in pairs:
-        if br.id not in by_branch:
-            by_branch[br.id] = (br, [])
-        by_branch[br.id][1].append(p)
-
-    branches_list = list(by_branch.values())
-    toc_items = [
-        {"num": f"{i + 1:02d}", "title": br.name, "subtitle": f"纳入 {len(ps)} 篇高质量文献"}
-        for i, (br, ps) in enumerate(branches_list[:4])
-    ]
-    toc_items.append({"num": f"{len(toc_items) + 1:02d}", "title": "横向对比与研究空白", "subtitle": "三线表矩阵与待解决问题"})
-
-    pillar_cards = [
-        {
-            "badge": f"{i + 1:02d}",
-            "heading": br.name,
-            "body": "；".join(p.short_title for p in ps[:3]),
-            "highlight": br.gap_note,
-        }
-        for i, (br, ps) in enumerate(branches_list[:3])
-    ]
-    gap_left = [f"{br.name}：代表作 {ps[0].short_title}（{ps[0].year or '-'}）" for br, ps in branches_list[:3] if ps]
-    gap_right = [f"{br.name}：{br.gap_note.replace('待解决：', '')}" for br, _ in branches_list[:4]]
-
-    table_rows = [
-        [
-            p.short_title,
-            (p.venue or "-")[:22],
-            p.cas_tier or "-",
-            str(p.year or "-"),
-            str(p.citation_count if p.citation_count is not None else "-"),
-        ]
-        for _, p in pairs[:6]
-    ]
-    refs = [
-        f"{p.authors[0] if p.authors else 'Unknown'}. {p.title}[J]. {p.venue or '-'}, {p.year or '-'}. {p.doi or p.arxiv_id or ''}".strip()
-        for _, p in pairs[:6]
-    ]
     inst = institution or {}
-    slides: list[dict[str, Any]] = [
-        {
-            "layout": "cover",
-            "title": run.topic,
-            "subtitle": f"近 {run.year_from}-{run.year_to} 高质量文献调研汇报",
-            "author": inst.get("presenter") or "",
-        },
-        {"layout": "toc", "title": "汇报目录", "toc_items": toc_items},
-        {"layout": "pillars", "title": f"{run.topic} — 子方向布局", "cards": pillar_cards},
-        {
-            "layout": "two_column",
-            "title": "子方向代表作与待解决问题",
-            "left_title": "近期代表性工作",
-            "left_bullets": gap_left,
-            "right_title": "研究空白（Research Gap）",
-            "right_bullets": gap_right,
-            "right_emphasis": True,
-        },
-        {
-            "layout": "comparison_table",
-            "title": "多文献横向对比矩阵",
-            "table_headers": ["论文", "期刊 / 平台", "中科院分区", "年份", "被引"],
-            "table_rows": table_rows,
-            "column_widths": [3.0, 1.8, 1.3, 0.8, 0.8],
-        },
-        {"layout": "references", "title": "参考文献", "bullets": refs},
-        {
-            "layout": "closing",
-            "title": "致谢与交流",
-            "subtitle": "感谢聆听 · 敬请批评指正",
-            "author": inst.get("presenter") or "",
-            "contact_info": inst.get("contact") or "",
-        },
-    ]
+    slides = _build_research_pptx_slides(run, pairs, institution=inst)
     out_name = filename or "research_landscape_report.pptx"
     return await execute_studio_tool(
         "generate_meeting_pptx",
