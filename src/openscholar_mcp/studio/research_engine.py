@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
+import re
+import tempfile
 import time
 import unicodedata
 import uuid
@@ -21,6 +24,7 @@ from openscholar_mcp.core.aggregator import PaperAggregator
 from openscholar_mcp.core.dedup import normalize_title
 from openscholar_mcp.core.journal_tags import parse_cas_tier
 from openscholar_mcp.core.models import Paper, PaperSummary, SearchFilter, normalize_doi
+from openscholar_mcp.core.pdf_extract import download_and_extract_oa_pdf
 from openscholar_mcp.studio.llm_client import LLMConfig, complete_json
 from openscholar_mcp.studio.tool_runner import execute_studio_tool
 
@@ -73,8 +77,23 @@ class MapBranch(BaseModel):
     name: str
     query: str
     gap_note: str
+    suggestion: str = ""
     papers: list[MapPaperNode] = Field(default_factory=list)
     total_matched: int = 0
+
+
+class PaperAnalysis(BaseModel):
+    """Structured deep-reading result extracted from abstract + OA fulltext."""
+
+    paper_id: str
+    problem: str = ""
+    method: str = ""
+    algorithm_steps: list[str] = Field(default_factory=list)
+    key_results: list[str] = Field(default_factory=list)
+    contribution: str = ""
+    limitation: str = ""
+    figures: list[str] = Field(default_factory=list)
+    source: str = "abstract"
 
 
 class CrossLink(BaseModel):
@@ -109,6 +128,7 @@ class ResearchRun(BaseModel):
     queries: list[SubQueryPlan] = Field(default_factory=list)
     landscape_map: LandscapeMap | None = None
     selected_paper_ids: list[str] = Field(default_factory=list)
+    paper_analyses: dict[str, PaperAnalysis] = Field(default_factory=dict)
     synthesis_markdown: str | None = None
     warnings: list[str] = Field(default_factory=list)
     created_at: float = Field(default_factory=time.time)
@@ -287,6 +307,222 @@ def _fallback_sub_queries(topic: str, mode: ResearchMode) -> list[SubQueryPlan]:
         SubQueryPlan(id=f"q{i + 1}", name=name, query=q, enabled=True)
         for i, (name, q) in enumerate(templates[:count])
     ]
+
+
+_PAPER_ANALYSIS_CONCURRENCY = 3
+_FULLTEXT_MAX_PAGES = 14
+_FULLTEXT_MAX_CHARS = 14000
+
+
+def _split_sentences(text: str) -> list[str]:
+    cleaned = " ".join((text or "").split())
+    if not cleaned:
+        return []
+    parts = re.split(r"(?<=[.!?。！？])\s+", cleaned)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _extract_figure_captions(text: str, max_items: int = 4) -> list[str]:
+    """Pull figure/table captions from plain text (fulltext or abstract)."""
+    cleaned = " ".join((text or "").split())
+    if not cleaned:
+        return []
+    patterns = [
+        r"((?:Fig\.?|Figure)\s*\d+[\.:]?\s*[^.]{10,200}(?:\.|$))",
+        r"(图\s*\d+[\.:、]?\s*[^。]{8,120}(?:。|$))",
+        r"((?:Table|Tab\.?)\s*\d+[\.:]?\s*[^.]{8,160}(?:\.|$))",
+        r"(表\s*\d+[\.:、]?\s*[^。]{6,120}(?:。|$))",
+    ]
+    captions: list[str] = []
+    seen: set[str] = set()
+    for pat in patterns:
+        for m in re.finditer(pat, cleaned):
+            caption = " ".join(m.group(1).split()).strip()
+            if len(caption) < 8:
+                continue
+            key = caption[:60]
+            if key in seen:
+                continue
+            seen.add(key)
+            captions.append(caption)
+            if len(captions) >= max_items:
+                return captions
+    return captions
+
+
+def _deterministic_analysis(
+    node: MapPaperNode,
+    abstract: str,
+    fulltext: str | None,
+    figures: list[str] | None = None,
+) -> PaperAnalysis:
+    """Degraded-but-factual analysis from abstract text only (no LLM)."""
+    text = " ".join((abstract or "").split())
+    sentences = _split_sentences(text)
+
+    method_keywords = (
+        "propose", "proposed", "present", "develop", "introduce", "method", "framework",
+        "model", "algorithm", "approach", "using", "based on", "we design", "we build",
+        "提出", "采用", "构建", "设计", "方法", "模型", "算法", "框架", "基于",
+    )
+    result_keywords = (
+        "achieve", "outperform", "improve", "reduce", "increase", "accuracy", "result",
+        "show", "demonstrate", "state-of-the-art", "%",
+        "达到", "提升", "降低", "优于", "结果表明", "实验", "准确率", "%",
+    )
+    method_sents = [s for s in sentences if any(k in s.lower() for k in method_keywords)]
+    result_sents = [
+        s for s in sentences
+        if any(k in s.lower() for k in result_keywords) and any(ch.isdigit() for ch in s)
+    ]
+
+    problem = sentences[0] if sentences else text[:160]
+    method = method_sents[0] if method_sents else ""
+    key_results = result_sents[:3]
+    contribution = sentences[-1] if len(sentences) > 1 else ""
+
+    return PaperAnalysis(
+        paper_id=node.id,
+        problem=problem,
+        method=method,
+        algorithm_steps=[],
+        key_results=key_results,
+        contribution=contribution,
+        limitation="",
+        figures=list(figures or []),
+        source="abstract",
+    )
+
+
+async def analyze_paper(
+    node: MapPaperNode,
+    aggregator: PaperAggregator,
+    llm_config: LLMConfig | None = None,
+    http_client: httpx.AsyncClient | None = None,
+    try_fulltext: bool = True,
+) -> PaperAnalysis:
+    """Deep-read one paper: abstract + optional OA fulltext -> structured analysis."""
+    ident = node.doi or node.arxiv_id or node.openalex_id
+    abstract = node.abstract or ""
+    fulltext: str | None = None
+    source = "abstract"
+
+    if ident and not abstract:
+        try:
+            detail = await aggregator.get_paper_detail(ident)
+            if detail and detail.abstract:
+                abstract = detail.abstract
+        except Exception:  # noqa: BLE001
+            pass
+
+    if try_fulltext and ident and http_client is not None:
+        try:
+            oa_info = await aggregator.get_open_access_fulltext(ident)
+            pdf_url = oa_info.get("best_pdf_url")
+            if pdf_url:
+                with tempfile.TemporaryDirectory(prefix="openscholar_analysis_") as tmp:
+                    extracted = await download_and_extract_oa_pdf(
+                        http_client,
+                        pdf_url,
+                        Path(tmp) / "paper.pdf",
+                        max_pages=_FULLTEXT_MAX_PAGES,
+                        max_chars=_FULLTEXT_MAX_CHARS,
+                    )
+                    fulltext = extracted.get("text") or ""
+                    if fulltext:
+                        source = "fulltext"
+        except Exception:  # noqa: BLE001
+            fulltext = None
+
+    figures = _extract_figure_captions(fulltext or "") or _extract_figure_captions(abstract or "")
+
+    if llm_config is not None:
+        payload = {
+            "title": node.title,
+            "abstract": (abstract or "")[:2000],
+            "fulltext_excerpt": (fulltext or "")[:9000],
+        }
+        sys_prompt = (
+            "你是学术论文精读助手。请严格基于给定的论文标题、摘要与 OA 全文摘录，"
+            "提取结构化信息，绝不编造数值或结论；缺失的字段留空字符串或空数组。"
+            "严格只输出 JSON："
+            '{"problem": "研究问题/目标(一句话)", "method": "方法/算法概述(一句话)", '
+            '"algorithm_steps": ["步骤1", "步骤2"], "key_results": ["关键结果(含数值)"], '
+            '"contribution": "创新点", "limitation": "局限/待改进", "figures": ["图表说明"]}'
+        )
+        llm_out = await complete_json(
+            llm_config,
+            sys_prompt,
+            json.dumps(payload, ensure_ascii=False),
+            http_client=http_client,
+        )
+        if isinstance(llm_out, dict):
+            analysis = PaperAnalysis(
+                paper_id=node.id,
+                problem=str(llm_out.get("problem") or "").strip(),
+                method=str(llm_out.get("method") or "").strip(),
+                algorithm_steps=[
+                    str(s).strip()
+                    for s in (llm_out.get("algorithm_steps") or [])
+                    if str(s).strip()
+                ],
+                key_results=[
+                    str(s).strip()
+                    for s in (llm_out.get("key_results") or [])
+                    if str(s).strip()
+                ],
+                contribution=str(llm_out.get("contribution") or "").strip(),
+                limitation=str(llm_out.get("limitation") or "").strip(),
+                figures=[
+                    str(s).strip()
+                    for s in (llm_out.get("figures") or [])
+                    if str(s).strip()
+                ]
+                or figures,
+                source=source,
+            )
+            if analysis.problem or analysis.method or analysis.key_results or analysis.algorithm_steps:
+                return analysis
+
+    return _deterministic_analysis(node, abstract, fulltext, figures=figures)
+
+
+async def _ensure_paper_analyses(
+    run: ResearchRun,
+    pairs: list[tuple[MapBranch, MapPaperNode]],
+    aggregator: PaperAggregator,
+    llm_config: LLMConfig | None,
+    *,
+    max_papers: int = 6,
+    fulltext_limit: int = 4,
+) -> dict[str, PaperAnalysis]:
+    """Run deep analysis on the top papers (by quality score) and persist into the run."""
+    ordered = sorted(pairs, key=lambda x: x[1].quality_score, reverse=True)[:max_papers]
+    sem = asyncio.Semaphore(_PAPER_ANALYSIS_CONCURRENCY)
+
+    async def _one(node: MapPaperNode, idx: int, client: httpx.AsyncClient) -> PaperAnalysis | None:
+        if node.id in run.paper_analyses:
+            return run.paper_analyses[node.id]
+        async with sem:
+            return await analyze_paper(
+                node,
+                aggregator,
+                llm_config=llm_config,
+                http_client=client,
+                try_fulltext=(idx < fulltext_limit),
+            )
+
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(40.0, connect=15.0),
+        follow_redirects=True,
+        trust_env=True,
+    ) as client:
+        results = await asyncio.gather(*(_one(p, i, client) for i, (_, p) in enumerate(ordered)))
+
+    for (_, node), res in zip(ordered, results, strict=True):
+        if res is not None:
+            run.paper_analyses[node.id] = res
+    return run.paper_analyses
 
 
 async def plan_research_run(
@@ -516,6 +752,7 @@ async def execute_research_map(
 
         short_titles: dict[str, str] = {}
         gap_notes: dict[str, str] = {}
+        suggestions: dict[str, str] = {}
         if all_displayed:
             payload_for_llm = {
                 "topic": run.topic,
@@ -530,9 +767,12 @@ async def execute_research_map(
             }
             sys_prompt = (
                 "你是资深科研综述助手。请为每篇论文生成简洁准确的中文短标题（10-18字），"
-                "并为每个子方向写一条简洁的待解决问题便签（以'待解决：'开头，不超过22字）。"
+                "为每个子方向写一条简洁的待解决问题便签（以'待解决：'开头，不超过22字），"
+                "并为每个子方向给出一条面向研究生的具体选题建议（以'选题建议：'开头，不超过40字，"
+                "需点明可行的切入点、方法或公开基准）。"
                 "严格只输出 JSON："
-                '{"short_titles": {"paper_id": "中文短标题"}, "gap_notes": {"branch_id": "待解决：..."}}'
+                '{"short_titles": {"paper_id": "中文短标题"}, "gap_notes": {"branch_id": "待解决：..."}, '
+                '"suggestions": {"branch_id": "选题建议：..."}}'
             )
             llm_out = await complete_json(
                 llm_config,
@@ -547,6 +787,9 @@ async def execute_research_map(
                 gn = llm_out.get("gap_notes")
                 if isinstance(gn, dict):
                     gap_notes = {str(k): str(v).strip() for k, v in gn.items() if str(v).strip()}
+                sg = llm_out.get("suggestions")
+                if isinstance(sg, dict):
+                    suggestions = {str(k): str(v).strip() for k, v in sg.items() if str(v).strip()}
 
         branches: list[MapBranch] = []
         for q in enabled_queries:
@@ -557,12 +800,16 @@ async def execute_research_map(
             raw_gap = gap_notes.get(q.id) or "待解决：跨工况验证与公开基准仍待完善"
             if not raw_gap.startswith("待解决"):
                 raw_gap = f"待解决：{raw_gap}"
+            raw_suggestion = suggestions.get(q.id) or ""
+            if raw_suggestion and not raw_suggestion.startswith("选题建议"):
+                raw_suggestion = f"选题建议：{raw_suggestion}"
             branches.append(
                 MapBranch(
                     id=q.id,
                     name=q.name,
                     query=q.query,
                     gap_note=raw_gap,
+                    suggestion=raw_suggestion,
                     papers=nodes,
                     total_matched=len(branch_raw[q.id]),
                 )
@@ -663,6 +910,14 @@ def _strip_gap_prefix(gap_note: str | None) -> str:
     return cleaned
 
 
+def _strip_suggestion_prefix(suggestion: str | None) -> str:
+    cleaned = " ".join((suggestion or "").split())
+    for prefix in ("选题建议：", "选题建议:"):
+        if cleaned.startswith(prefix):
+            return cleaned[len(prefix) :].strip()
+    return cleaned
+
+
 def _format_ppt_reference(paper: MapPaperNode) -> str:
     """Format one concise reference preserving first author, venue, year, and DOI/arXiv ID."""
     first_author = paper.authors[0] if paper.authors else "Unknown"
@@ -722,10 +977,85 @@ def _paginate_references(
     return pages
 
 
+def _paper_deepdive_slides(
+    pairs: list[tuple[MapBranch, MapPaperNode]],
+    analyses: dict[str, PaperAnalysis],
+    *,
+    max_papers: int = 4,
+    roadmap_limit: int = 2,
+) -> list[dict[str, Any]]:
+    """Build per-paper deep-reading slides (problem/method -> algorithm -> results)."""
+    meaningful: list[tuple[MapBranch, MapPaperNode, PaperAnalysis]] = []
+    for br, p in pairs:
+        a = analyses.get(p.id)
+        if a is None:
+            continue
+        if not (a.problem or a.method or a.key_results or a.algorithm_steps):
+            continue
+        meaningful.append((br, p, a))
+        if len(meaningful) >= max_papers:
+            break
+
+    slides: list[dict[str, Any]] = []
+    for i, (_, p, a) in enumerate(meaningful):
+        short = _normalize_ppt_text(p.short_title or p.title, 26.0, fallback="文献精读")
+
+        if a.algorithm_steps and i < roadmap_limit:
+            steps = [
+                {
+                    "badge": f"STEP {j + 1:02d}",
+                    "heading": _normalize_ppt_text(step, 22.0, fallback=f"步骤 {j + 1}"),
+                    "body": "",
+                    "highlight": "",
+                }
+                for j, step in enumerate(a.algorithm_steps[:4])
+            ]
+            if steps:
+                slides.append(
+                    {
+                        "layout": "roadmap",
+                        "title": f"方法流程 · {short}",
+                        "cards": steps,
+                        "notes": f"{p.title}\n\n方法/算法流程：{'；'.join(a.algorithm_steps)}",
+                    }
+                )
+
+        left_bullets: list[str] = []
+        if a.problem:
+            left_bullets.append(f"研究问题：{a.problem}")
+        if a.method:
+            left_bullets.append(f"方法 / 算法：{a.method}")
+        right_bullets: list[str] = list(a.key_results[:3])
+        if a.contribution:
+            right_bullets.append(f"创新点：{a.contribution}")
+        if a.limitation:
+            right_bullets.append(f"局限：{a.limitation}")
+        if a.figures:
+            right_bullets.append(f"图表：{'；'.join(a.figures[:2])}")
+
+        slides.append(
+            {
+                "layout": "two_column",
+                "title": f"精读 · {short}",
+                "left_title": "研究问题与方法",
+                "left_bullets": left_bullets or [a.problem or a.method or "见原文"],
+                "right_title": "关键结果与贡献",
+                "right_bullets": right_bullets or ["详见原文"],
+                "notes": (
+                    f"{p.title}\n\n问题：{a.problem}\n方法：{a.method}"
+                    f"\n结果：{'；'.join(a.key_results)}\n创新：{a.contribution}\n局限：{a.limitation}"
+                ),
+            }
+        )
+
+    return slides
+
+
 def _build_research_pptx_slides(
     run: ResearchRun,
     pairs: list[tuple[MapBranch, MapPaperNode]],
     institution: dict[str, Any] | None = None,
+    analyses: dict[str, PaperAnalysis] | None = None,
 ) -> list[dict[str, Any]]:
     """Assemble capacity-safe SlideSpec dicts for the research landscape PPTX."""
     by_branch: dict[str, tuple[MapBranch, list[MapPaperNode]]] = {}
@@ -813,6 +1143,7 @@ def _build_research_pptx_slides(
         ]
 
     inst = institution or {}
+    deep_dive_slides = _paper_deepdive_slides(pairs, analyses or {})
     return [
         {
             "layout": "cover",
@@ -827,6 +1158,7 @@ def _build_research_pptx_slides(
             "section_label": "子方向布局",
             "cards": pillar_cards,
         },
+        *deep_dive_slides,
         {
             "layout": "two_column",
             "title": "子方向代表作与待解决问题",
@@ -866,6 +1198,99 @@ def _resolve_selected_nodes(run: ResearchRun, selected_paper_ids: list[str]) -> 
     return matched
 
 
+def _build_review_markdown(
+    run: ResearchRun,
+    pairs: list[tuple[MapBranch, MapPaperNode]],
+    analyses: dict[str, PaperAnalysis],
+) -> str:
+    """Structured, grad-student-oriented literature review report (deterministic from facts)."""
+    by_branch: dict[str, tuple[MapBranch, list[MapPaperNode]]] = {}
+    for br, p in pairs:
+        by_branch.setdefault(br.id, (br, []) )[1].append(p)
+
+    mode_label = "深度" if run.mode == "deep" else "快速"
+    lines: list[str] = [
+        f"# {run.topic} · 方向文献精读报告",
+        "",
+        f"> 检索范围：{run.year_from}–{run.year_to} ｜ 模式：{mode_label} ｜ 纳入文献：{len(pairs)} 篇",
+        "",
+        "## 一、研究全景与子方向",
+        "",
+    ]
+    for br, ps in by_branch.values():
+        lines.append(f"### {br.name}")
+        lines.append(f"- 检索词：`{br.query}`")
+        lines.append(f"- 代表文献：{'、'.join(p.short_title or p.title for p in ps[:3])}")
+        lines.append(f"- 研究空白：{_strip_gap_prefix(br.gap_note) or '待补充'}")
+        if br.suggestion:
+            lines.append(f"- 选题建议：{_strip_suggestion_prefix(br.suggestion)}")
+        lines.append("")
+
+    lines.append("## 二、逐篇精读卡片")
+    lines.append("")
+    for idx, (_, p) in enumerate(pairs, start=1):
+        a = analyses.get(p.id)
+        lines.append(f"### [{idx}] {p.short_title or p.title}")
+        lines.append("")
+        lines.append(
+            f"- **来源**：{p.venue or '-'}（{p.year or '-'}）｜ {p.cas_tier or '未分级'}｜ 被引 {p.citation_count if p.citation_count is not None else '-'}"
+        )
+        lines.append(f"- **标识**：`{p.doi or p.arxiv_id or p.openalex_id or '-'}`")
+        if a is None or not (a.problem or a.method or a.key_results or a.algorithm_steps):
+            lines.append("- **精读**：暂无结构化分析（可尝试 OA 全文获取）。")
+        else:
+            if a.problem:
+                lines.append(f"- **研究问题**：{a.problem}")
+            if a.method:
+                lines.append(f"- **方法 / 算法**：{a.method}")
+            if a.algorithm_steps:
+                lines.append("- **算法步骤**：")
+                for s in a.algorithm_steps:
+                    lines.append(f"  - {s}")
+            if a.key_results:
+                lines.append("- **关键结果**：")
+                for r in a.key_results:
+                    lines.append(f"  - {r}")
+            if a.contribution:
+                lines.append(f"- **创新点**：{a.contribution}")
+            if a.limitation:
+                lines.append(f"- **局限 / 待改进**：{a.limitation}")
+            if a.figures:
+                lines.append(f"- **图表证据**：{'；'.join(a.figures)}")
+        lines.append("")
+
+    lines.append("## 三、文献横向对比表")
+    lines.append("")
+    lines.append("| 论文 | 方法 / 算法 | 关键结果 | 年份 | 被引 |")
+    lines.append("| :--- | :--- | :--- | :---: | :---: |")
+    for _, p in pairs:
+        a = analyses.get(p.id)
+        method = (a.method if a else "") or "-"
+        result = (a.key_results[0] if a and a.key_results else "") or "-"
+        lines.append(
+            f"| {p.short_title or p.title} | {method} | {result} | {p.year or '-'} | {p.citation_count if p.citation_count is not None else '-'} |"
+        )
+    lines.append("")
+
+    lines.append("## 四、研究空白与选题建议")
+    lines.append("")
+    for br, _ in by_branch.values():
+        lines.append(f"### {br.name}")
+        lines.append(f"- **研究空白**：{_strip_gap_prefix(br.gap_note) or '待补充'}")
+        suggestion = _strip_suggestion_prefix(br.suggestion)
+        lines.append(
+            f"- **选题建议**：{suggestion or '结合跨子方向文献，优先选择有公开基准、可复现且近期高被引的方向切入。'}"
+        )
+        lines.append("")
+
+    lines.append("## 五、参考文献")
+    lines.append("")
+    for idx, (_, p) in enumerate(pairs, start=1):
+        lines.append(f"[{idx}] {_format_ppt_reference(p)}")
+    lines.append("")
+    return "\n".join(lines)
+
+
 async def deliver_from_run(
     run: ResearchRun,
     action: Literal["pptx", "citations", "review"],
@@ -875,8 +1300,9 @@ async def deliver_from_run(
     llm_config: LLMConfig | None,
     aggregator: PaperAggregator,
     filename: str | None = None,
+    store: ResearchRunStore | None = None,
 ) -> dict[str, Any]:
-    """Generate citations, structured review Markdown, or optional group-meeting PPTX."""
+    """Generate citations, structured review Markdown, or group-meeting PPTX (with deep analysis)."""
     pairs = _resolve_selected_nodes(run, selected_paper_ids)
     if not pairs:
         return {"error": "当前文献地图为空或未选中有效论文。"}
@@ -898,74 +1324,19 @@ async def deliver_from_run(
         return {"format": citation_format, "formatted_text": "\n".join(lines), "count": len(lines)}
 
     if action == "review":
-        enriched_items: list[dict[str, Any]] = []
-        for br, p in pairs[:6]:
-            abstract = p.abstract or ""
-            ident = p.doi or p.arxiv_id or p.openalex_id
-            if ident and not abstract:
-                try:
-                    detail = await aggregator.get_paper_detail(ident)
-                    if detail and detail.abstract:
-                        abstract = detail.abstract[:500]
-                except Exception:  # noqa: BLE001
-                    pass
-            enriched_items.append(
-                {
-                    "branch": br.name,
-                    "gap": br.gap_note,
-                    "title": p.title,
-                    "short_title": p.short_title,
-                    "year": p.year,
-                    "venue": p.venue,
-                    "cas_tier": p.cas_tier or "-",
-                    "citations": p.citation_count,
-                    "doi": p.doi or p.arxiv_id or "",
-                    "abstract": abstract,
-                }
-            )
-
-        sys_prompt = (
-            "你是科研综述撰写助手。请基于提供的真实论文信息撰写结构化中文 Markdown 综述，"
-            "必须包含：1) 子方向概览；2) 论文对比三线表；3) 各子方向 Research Gap；4) 参考引文。"
-            "严格只输出 JSON：{\"markdown\": \"...\"}"
-        )
-        llm_res = await complete_json(
-            llm_config,
-            sys_prompt,
-            json.dumps({"topic": run.topic, "papers": enriched_items}, ensure_ascii=False),
-        )
-        if isinstance(llm_res, dict) and isinstance(llm_res.get("markdown"), str) and llm_res["markdown"].strip():
-            md = llm_res["markdown"].strip()
-        else:
-            # Clean deterministic Markdown synthesis fallback
-            table_rows = "\n".join(
-                f"| {p.short_title} | {p.venue or '-'} | {p.cas_tier or '-'} | {p.year or '-'} | {p.citation_count if p.citation_count is not None else '-'} |"
-                for _, p in pairs
-            )
-            by_br: dict[str, list[tuple[MapBranch, MapPaperNode]]] = {}
-            for br, p in pairs:
-                by_br.setdefault(br.id, []).append((br, p))
-            branch_sections = []
-            for items in by_br.values():
-                br = items[0][0]
-                bullets = "\n".join(
-                    f"- **{p.short_title}**（{p.year or '-'}，{p.venue or '-'}，{p.cas_tier or '未分级'}）：{p.title}"
-                    for _, p in items
-                )
-                branch_sections.append(f"### {br.name}\n\n{bullets}\n\n> {br.gap_note}")
-            md = (
-                f"## {run.topic} · 近期高质量文献综述\n\n"
-                + "\n\n".join(branch_sections)
-                + "\n\n### 文献横向对比表\n\n"
-                "| 论文 | 期刊 / 平台 | 中科院分区 | 年份 | 被引 |\n"
-                "| --- | --- | --- | --- | --- |\n"
-                + table_rows
-            )
+        analyses = await _ensure_paper_analyses(run, pairs, aggregator, llm_config)
+        md = _build_review_markdown(run, pairs, analyses)
+        run.synthesis_markdown = md
+        if store is not None:
+            await store.save(run)
         return {"markdown": md, "count": len(pairs)}
 
     # action == "pptx"
+    analyses = await _ensure_paper_analyses(run, pairs, aggregator, llm_config)
+    if store is not None:
+        await store.save(run)
     inst = institution or {}
-    slides = _build_research_pptx_slides(run, pairs, institution=inst)
+    slides = _build_research_pptx_slides(run, pairs, institution=inst, analyses=analyses)
     out_name = filename or "research_landscape_report.pptx"
     return await execute_studio_tool(
         "generate_meeting_pptx",

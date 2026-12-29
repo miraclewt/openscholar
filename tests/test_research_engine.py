@@ -21,8 +21,11 @@ from openscholar_mcp.studio.research_engine import (
     LandscapeMap,
     MapBranch,
     MapPaperNode,
+    PaperAnalysis,
     ResearchRun,
     ResearchRunStore,
+    _build_research_pptx_slides,
+    _build_review_markdown,
     _format_ppt_reference,
     _paginate_references,
     _visual_width_units,
@@ -312,6 +315,41 @@ def _make_long_english_research_run() -> ResearchRun:
             links=[],
         ),
     )
+
+
+def test_deepdive_slides_and_structured_review_from_analyses() -> None:
+    run = _make_long_english_research_run()
+    pairs = [(br, p) for br in run.landscape_map.branches for p in br.papers]
+    assert pairs
+    node = pairs[0][1]
+    analysis = PaperAnalysis(
+        paper_id=node.id,
+        problem="How to suppress thermal runaway in solid-state cells?",
+        method="A physics-informed hybrid model",
+        algorithm_steps=["Preprocess", "Encode physics priors", "Joint train", "Validate"],
+        key_results=["Accuracy +12%", "Outperforms SOTA on public benchmark"],
+        contribution="First to fuse X and Y",
+        limitation="No cross-chemistry validation",
+        figures=["Fig.1 architecture"],
+        source="fulltext",
+    )
+    run.paper_analyses = {node.id: analysis}
+
+    slides = _build_research_pptx_slides(run, pairs, analyses=run.paper_analyses)
+    layouts = [s["layout"] for s in slides]
+    assert "roadmap" in layouts
+    assert layouts.index("roadmap") < layouts.index("comparison_table")
+    deep = [s for s in slides if s["layout"] == "two_column" and s["title"].startswith("精读")]
+    assert deep, "expected per-paper deep-dive two_column slide"
+    roadmap = next(s for s in slides if s["layout"] == "roadmap")
+    assert roadmap["cards"][0]["heading"].startswith("Preprocess")
+
+    md = _build_review_markdown(run, pairs, run.paper_analyses)
+    assert "文献横向对比表" in md
+    assert "选题建议" in md
+    assert "算法步骤" in md
+    assert "关键结果" in md
+    assert "Accuracy +12%" in md
 
 
 @pytest.mark.asyncio

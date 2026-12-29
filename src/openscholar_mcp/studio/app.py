@@ -544,10 +544,8 @@ async def research_deliver(request: Request) -> JSONResponse:
         llm_config=llm_cfg,
         aggregator=mcp_server.get_aggregator(),
         filename=body.get("filename"),
+        store=store,
     )
-    if action == "review" and result.get("markdown"):
-        run.synthesis_markdown = result["markdown"]
-        await store.save(run)
     return JSONResponse(result)
 
 
