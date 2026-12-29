@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import unicodedata
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
@@ -157,39 +158,244 @@ def _esc(text: str) -> str:
     return html.escape(str(text), quote=True)
 
 
-def _char_width_units(ch: str) -> float:
+def _is_fullwidth_char(ch: str) -> bool:
     code = ord(ch)
     if (
         0x2E80 <= code <= 0x9FFF
         or 0xF900 <= code <= 0xFAFF
         or 0xFF00 <= code <= 0xFF60
         or 0x3000 <= code <= 0x303F
+        or 0xFE30 <= code <= 0xFE6F
     ):
+        return True
+    return unicodedata.east_asian_width(ch) in ("W", "F")
+
+
+def _char_width_units(ch: str) -> float:
+    if _is_fullwidth_char(ch):
         return 1.0
+    if ch in "WM":
+        return 0.95
     if ch.isupper():
-        return 0.62
+        return 0.74
+    if ch in "wm":
+        return 0.82
+    if ch in "ilIjtfr1.,:;'|![]()":
+        return 0.38
     if ch.isspace():
-        return 0.30
-    return 0.54
+        return 0.32
+    if ch in "@%&#—–…":
+        return 0.90
+    if ch.isascii():
+        return 0.58
+    return 0.74
 
 
-def _text_width_px(text: str, font_size: float) -> float:
-    return sum(_char_width_units(ch) for ch in text) * font_size
+def _text_width_px(
+    text: str,
+    font_size: float,
+    *,
+    bold: bool = False,
+    letter_spacing: float = 0.0,
+    serif: bool = False,
+    include_headroom: bool = True,
+) -> float:
+    if not text:
+        return 0.0
+    width = 0.0
+    prev_non_ws_cjk: bool | None = None
+    script_switches = 0
+    upper_count = 0
+    cased_count = 0
+
+    for ch in text:
+        is_cjk = _is_fullwidth_char(ch)
+        units = _char_width_units(ch)
+        if bold and not is_cjk:
+            units *= 1.06
+        width += units * font_size
+        if not ch.isspace():
+            if prev_non_ws_cjk is not None and prev_non_ws_cjk != is_cjk:
+                script_switches += 1
+            prev_non_ws_cjk = is_cjk
+        if ch.isascii() and ch.isalpha():
+            cased_count += 1
+            if ch.isupper():
+                upper_count += 1
+
+    width += letter_spacing * max(len(text) - 1, 0)
+    if script_switches:
+        width += 0.18 * font_size * script_switches
+    if include_headroom:
+        caps_ratio = (upper_count / cased_count) if cased_count else 0.0
+        headroom = (1.14 + 0.24 * caps_ratio) if serif else (1.08 + 0.08 * caps_ratio)
+        width *= headroom
+    return width
 
 
-def _fit_single_line_font(text: str, max_width_px: float, max_size: float, min_size: float) -> float:
+def _fit_single_line_font(
+    text: str,
+    max_width_px: float,
+    max_size: float,
+    min_size: float,
+    *,
+    bold: bool = False,
+    letter_spacing: float = 0.0,
+    serif: bool = False,
+) -> float:
     if not text:
         return max_size
-    est = _text_width_px(text, max_size)
+    est = _text_width_px(
+        text,
+        max_size,
+        bold=bold,
+        letter_spacing=letter_spacing,
+        serif=serif,
+    )
     if est <= max_width_px:
         return max_size
     scaled = max_size * (max_width_px / est) * 0.96
-    return max(min_size, round(scaled, 1))
+    size = max(min_size, min(max_size, round(scaled, 1)))
+    while size > min_size and _text_width_px(
+        text,
+        size,
+        bold=bold,
+        letter_spacing=letter_spacing,
+        serif=serif,
+    ) > max_width_px:
+        size = max(min_size, round(size - 0.5, 1))
+    return size
 
 
-def wrap_text(text: str, max_width_px: float, font_size: float) -> list[str]:
+def _truncate_line(
+    text: str,
+    max_width_px: float,
+    font_size: float,
+    *,
+    bold: bool = False,
+    letter_spacing: float = 0.0,
+    serif: bool = False,
+) -> str:
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    if (
+        _text_width_px(
+            cleaned,
+            font_size,
+            bold=bold,
+            letter_spacing=letter_spacing,
+            serif=serif,
+        )
+        <= max_width_px
+    ):
+        return cleaned
+
+    lo, hi = 0, len(cleaned)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        candidate = cleaned[:mid].rstrip(" ,;:-/·|—–…") + "…"
+        if (
+            _text_width_px(
+                candidate,
+                font_size,
+                bold=bold,
+                letter_spacing=letter_spacing,
+                serif=serif,
+            )
+            <= max_width_px
+        ):
+            lo = mid
+        else:
+            hi = mid - 1
+    if lo == 0:
+        return "…"
+    return cleaned[:lo].rstrip(" ,;:-/·|—–…") + "…"
+
+
+def _fit_single_line(
+    text: str,
+    max_width_px: float,
+    max_size: float,
+    min_size: float,
+    *,
+    bold: bool = False,
+    letter_spacing: float = 0.0,
+    serif: bool = False,
+) -> tuple[str, float]:
+    cleaned = re.sub(r"\s+", " ", text.strip())
+    if not cleaned:
+        return "", max_size
+    size = _fit_single_line_font(
+        cleaned,
+        max_width_px,
+        max_size,
+        min_size,
+        bold=bold,
+        letter_spacing=letter_spacing,
+        serif=serif,
+    )
+    fitted = _truncate_line(
+        cleaned,
+        max_width_px,
+        size,
+        bold=bold,
+        letter_spacing=letter_spacing,
+        serif=serif,
+    )
+    return fitted, size
+
+
+def wrap_text(
+    text: str,
+    max_width_px: float,
+    font_size: float,
+    *,
+    bold: bool = False,
+    letter_spacing: float = 0.0,
+    serif: bool = False,
+) -> list[str]:
     """Wrap mixed CJK and Latin text conservatively to fit within max_width_px."""
-    max_units = max(4.0, (max_width_px * 0.94) / font_size)
+    limit = max(font_size * 3.0, max_width_px * 0.97)
+
+    def _fits(candidate: str) -> bool:
+        return (
+            _text_width_px(
+                candidate,
+                font_size,
+                bold=bold,
+                letter_spacing=letter_spacing,
+                serif=serif,
+            )
+            <= limit
+        )
+
+    def _split_oversized_token(token: str) -> list[str]:
+        parts = [p for p in re.split(r"(?<=[/\-_?&=:.])", token) if p]
+        chunks: list[str] = []
+        buf = ""
+        for part in parts:
+            if buf and _fits(buf + part):
+                buf += part
+            elif not buf and _fits(part):
+                buf = part
+            else:
+                if buf:
+                    chunks.append(buf)
+                    buf = ""
+                if _fits(part):
+                    buf = part
+                else:
+                    for ch in part:
+                        if buf and not _fits(buf + ch):
+                            chunks.append(buf)
+                            buf = ch
+                        else:
+                            buf += ch
+        if buf:
+            chunks.append(buf)
+        return chunks
+
     paragraphs = text.replace("\r\n", "\n").split("\n")
     wrapped_lines: list[str] = []
 
@@ -198,58 +404,148 @@ def wrap_text(text: str, max_width_px: float, font_size: float) -> list[str]:
         if not stripped:
             continue
         current = ""
-        current_units = 0.0
         idx = 0
         length = len(stripped)
         while idx < length:
             ch = stripped[idx]
-            if ch.isascii() and ch.isalnum():
+            if ch.isascii() and not ch.isspace():
                 end = idx
-                while end < length and stripped[end].isascii() and (
-                    stripped[end].isalnum() or stripped[end] in "-_./:+"
-                ):
+                while end < length and stripped[end].isascii() and not stripped[end].isspace():
                     end += 1
                 token = stripped[idx:end]
-                token_units = sum(_char_width_units(c) for c in token)
-                if current and current_units + token_units > max_units:
-                    wrapped_lines.append(current.rstrip())
-                    current = ""
-                    current_units = 0.0
-                if token_units > max_units:
-                    for tc in token:
-                        tu = _char_width_units(tc)
-                        if current and current_units + tu > max_units:
-                            wrapped_lines.append(current.rstrip())
-                            current = tc
-                            current_units = tu
-                        else:
-                            current += tc
-                            current_units += tu
-                else:
+                if current and _fits(current + token):
                     current += token
-                    current_units += token_units
+                elif not current and _fits(token):
+                    current = token
+                else:
+                    if current.strip():
+                        wrapped_lines.append(current.rstrip())
+                        current = ""
+                    if _fits(token):
+                        current = token
+                    else:
+                        token_chunks = _split_oversized_token(token)
+                        wrapped_lines.extend(token_chunks[:-1])
+                        current = token_chunks[-1] if token_chunks else ""
                 idx = end
                 continue
 
-            ch_units = _char_width_units(ch)
-            if current and current_units + ch_units > max_units:
+            if ch.isspace():
+                if current and not current.endswith(" "):
+                    if _fits(current + " "):
+                        current += " "
+                    else:
+                        wrapped_lines.append(current.rstrip())
+                        current = ""
+                idx += 1
+                continue
+
+            if current and not _fits(current + ch):
                 wrapped_lines.append(current.rstrip())
-                if ch.isspace():
-                    current = ""
-                    current_units = 0.0
-                else:
-                    current = ch
-                    current_units = ch_units
+                current = ch
             else:
-                if not (ch.isspace() and not current):
-                    current += ch
-                    current_units += ch_units
+                current += ch
             idx += 1
 
         if current.strip():
             wrapped_lines.append(current.rstrip())
 
     return wrapped_lines or [""]
+
+
+def _wrap_and_clamp(
+    text: str,
+    max_width_px: float,
+    font_size: float,
+    max_lines: int,
+    *,
+    bold: bool = False,
+    letter_spacing: float = 0.0,
+    serif: bool = False,
+) -> list[str]:
+    if max_lines <= 0:
+        return []
+    lines = wrap_text(
+        text,
+        max_width_px,
+        font_size,
+        bold=bold,
+        letter_spacing=letter_spacing,
+        serif=serif,
+    )
+    if len(lines) <= max_lines:
+        return lines
+    kept = lines[:max_lines]
+    tail = kept[-1].rstrip(" ,;:-/·|—–…") + "…"
+    if (
+        _text_width_px(
+            tail,
+            font_size,
+            bold=bold,
+            letter_spacing=letter_spacing,
+            serif=serif,
+        )
+        <= max_width_px
+    ):
+        kept[-1] = tail
+    else:
+        kept[-1] = _truncate_line(
+            kept[-1],
+            max_width_px,
+            font_size,
+            bold=bold,
+            letter_spacing=letter_spacing,
+            serif=serif,
+        )
+    return kept
+
+
+def _fit_wrapped_lines(
+    text: str,
+    max_width_px: float,
+    max_lines: int,
+    max_size: float,
+    min_size: float,
+    *,
+    bold: bool = False,
+    letter_spacing: float = 0.0,
+    serif: bool = False,
+) -> tuple[list[str], float]:
+    cleaned = text.strip()
+    if not cleaned:
+        return [""], max_size
+    size = max_size
+    while True:
+        lines = wrap_text(
+            cleaned,
+            max_width_px,
+            size,
+            bold=bold,
+            letter_spacing=letter_spacing,
+            serif=serif,
+        )
+        if len(lines) <= max_lines:
+            return lines, round(size, 1)
+        if size <= min_size:
+            break
+        size = max(min_size, round(size - 1.0, 1))
+    clamped = _wrap_and_clamp(
+        cleaned,
+        max_width_px,
+        min_size,
+        max_lines,
+        bold=bold,
+        letter_spacing=letter_spacing,
+        serif=serif,
+    )
+    return clamped, round(min_size, 1)
+
+
+def _avail_lines(base_y: float, bottom_limit: float, line_h: float, font_size: float) -> int:
+    usable = bottom_limit - base_y - font_size * 0.38
+    if usable < 0:
+        return 0
+    return 1 + int(usable // line_h)
 
 
 def _render_text_lines(
@@ -325,16 +621,44 @@ def _render_brand_top_bar(
         if inst.university_en is not None
         else ("Tsinghua University" if univ == "清华大学" else "")
     )
-    en_x = 36 + _text_width_px(univ, 27) + 20
+    has_emblem = logo_asset is not None or inst.show_logo_placeholder
+    right_limit = 1184.0 if has_emblem else 1244.0
+    max_univ_w = min(560.0, right_limit - 36.0 - 220.0) if univ_en else (right_limit - 36.0)
+    univ_text, univ_sz = _fit_single_line(
+        univ,
+        max_univ_w,
+        27.0,
+        20.0,
+        letter_spacing=2.0,
+        serif=True,
+    )
+    univ_w = _text_width_px(
+        univ_text,
+        univ_sz,
+        letter_spacing=2.0,
+        serif=True,
+        include_headroom=True,
+    )
+    en_x = 36.0 + univ_w + 22.0
+    en_avail_w = right_limit - en_x
+
     parts = [
         '<g id="brand-top-bar" data-pptx-bounds="0 0 1280 62">',
         f'  <rect x="0" y="0" width="1280" height="60" fill="{palette["primary"]}"/>',
         f'  <rect x="0" y="60" width="1280" height="2" fill="{palette["primary_mid"]}"/>',
-        f'  <text x="36" y="39" font-size="27" letter-spacing="2" fill="#FFFFFF" font-family="{_esc(FONT_CALLIGRAPHY)}">{_esc(univ)}</text>',
+        f'  <text x="36" y="39" font-size="{univ_sz:.1f}" letter-spacing="2" fill="#FFFFFF" font-family="{_esc(FONT_CALLIGRAPHY)}">{_esc(univ_text)}</text>',
     ]
-    if univ_en:
+    if univ_en and en_avail_w >= 140.0:
+        en_text, en_sz = _fit_single_line(
+            univ_en,
+            en_avail_w,
+            16.0,
+            16.0,
+            letter_spacing=0.6,
+            serif=True,
+        )
         parts.append(
-            f'  <text x="{en_x:.1f}" y="38" font-size="14" letter-spacing="0.8" fill="#FFFFFF" fill-opacity="0.88" font-family="{_esc(FONT_SERIF_EN)}">{_esc(univ_en)}</text>'
+            f'  <text x="{en_x:.1f}" y="38" font-size="{en_sz:.1f}" letter-spacing="0.6" fill="#FFFFFF" fill-opacity="0.88" font-family="{_esc(FONT_SERIF_EN)}">{_esc(en_text)}</text>'
         )
     emblem = _render_emblem_in_bar(1222, 30, 44, logo_asset, inst.show_logo_placeholder)
     if emblem:
@@ -365,9 +689,8 @@ def _build_progress_steps(slides: list[SlideSpec]) -> list[tuple[int, str]]:
             steps.append((idx, f"{sec_counter:02d} 推进计划"))
             sec_counter += 1
         else:
-            short = sl.section_label or (
-                sl.title[:4] if len(sl.title) <= 4 else sl.title[:4]
-            )
+            raw_label = (sl.section_label or "").strip()
+            short = raw_label or sl.title.strip()[:4]
             if not re.match(r"^\d{2}\s", short):
                 short = f"{sec_counter:02d} {short}"
             steps.append((idx, short))
@@ -416,12 +739,19 @@ def _render_content_top_bar(
             parts.append(
                 f'  <rect x="{sx:.1f}" y="55" width="{step_w:.1f}" height="5" fill="#FFFFFF"/>'
             )
-        f_sz = 17.5 if is_active else 16.0
+        max_f_sz = 17.5 if is_active else 16.0
+        fitted_label, f_sz = _fit_single_line(
+            label,
+            step_w - 16.0,
+            max_f_sz,
+            16.0,
+            bold=is_active,
+        )
         f_wt = "700" if is_active else "400"
         f_op = "1" if is_active else "0.5"
         parts.append(
             f'  <text x="{sx + step_w / 2:.1f}" y="37" font-size="{f_sz:.1f}" font-weight="{f_wt}" '
-            f'fill="#FFFFFF" fill-opacity="{f_op}" text-anchor="middle" font-family="{_esc(FONT_SANS)}">{_esc(label)}</text>'
+            f'fill="#FFFFFF" fill-opacity="{f_op}" text-anchor="middle" font-family="{_esc(FONT_SANS)}">{_esc(fitted_label)}</text>'
         )
         if pos < n - 1:
             parts.append(
@@ -433,11 +763,11 @@ def _render_content_top_bar(
         parts.append(emblem)
     parts.append("</g>")
 
-    title_sz = _fit_single_line_font(title, 1200, 28, 22)
+    fitted_title, title_sz = _fit_single_line(title, 1192.0, 28.0, 20.0, bold=True)
     parts.extend(
         [
             '<g id="content-title-bar" data-pptx-bounds="36 82 1208 52">',
-            f'  {_render_text_lines([title], 36, 114, title_sz, 34, palette["text"], "bold")}',
+            f'  {_render_text_lines([fitted_title], 36, 114, title_sz, 34, palette["text"], "bold")}',
             f'  <line x1="36" y1="132" x2="1244" y2="132" stroke="{palette["rule_light"]}" stroke-width="1.2"/>',
             "</g>",
         ]
@@ -459,8 +789,16 @@ def _render_bottom_bar(
         f'  <rect x="0" y="684" width="1280" height="36" fill="{palette["primary"]}"/>',
     ]
     if motto:
+        motto_text, motto_sz = _fit_single_line(
+            motto,
+            1080.0,
+            20.0,
+            16.0,
+            letter_spacing=2.5,
+            serif=True,
+        )
         parts.append(
-            f'  <text x="36" y="709" font-size="20" letter-spacing="2.5" fill="#FFFFFF" fill-opacity="0.96" font-family="{_esc(FONT_CALLIGRAPHY)}">{_esc(motto)}</text>'
+            f'  <text x="36" y="709" font-size="{motto_sz:.1f}" letter-spacing="2.5" fill="#FFFFFF" fill-opacity="0.96" font-family="{_esc(FONT_CALLIGRAPHY)}">{_esc(motto_text)}</text>'
         )
     parts.append(
         f'  <text x="1244" y="708" font-size="14.5" font-weight="700" fill="#FFFFFF" text-anchor="end" font-family="{_esc(FONT_SANS)}">{page_num:02d} / {total_slides:02d}</text>'
@@ -588,15 +926,15 @@ def _render_cover_cards(
         parts.append(
             f'  {_render_text_lines([badge], cx + 24, y0 + 44, 22, 26, palette["primary"], "bold")}'
         )
-        h_size = _fit_single_line_font(heading, card_w - 48, 22, 18)
+        heading_text, h_size = _fit_single_line(heading, card_w - 48, 22, 17, bold=True)
         parts.append(
-            f'  {_render_text_lines([heading], cx + 24, y0 + 84, h_size, 28, palette["text"], "bold")}'
+            f'  {_render_text_lines([heading_text], cx + 24, y0 + 84, h_size, 28, palette["text"], "bold")}'
         )
         parts.append(
             f'  <line x1="{cx + 24:.1f}" y1="{y0 + 100:.1f}" x2="{cx + card_w - 24:.1f}" y2="{y0 + 100:.1f}" '
             f'stroke="{palette["rule"]}" stroke-width="0.9"/>'
         )
-        body_lines = wrap_text(body, card_w - 48, 17.5)[:3]
+        body_lines = _wrap_and_clamp(body, card_w - 48, 17.5, 3)
         parts.append(
             f'  {_render_text_lines(body_lines, cx + 24, y0 + 132, 17.5, 27, palette["muted"])}'
         )
@@ -604,9 +942,9 @@ def _render_cover_cards(
             parts.append(
                 f'  <rect x="{cx + 24:.1f}" y="{y0 + total_h - 46:.1f}" width="{card_w - 48:.1f}" height="30" fill="{palette["primary_tint"]}"/>'
             )
-            hl_size = _fit_single_line_font(highlight, card_w - 64, 15.5, 14)
+            hl_text, hl_size = _fit_single_line(highlight, card_w - 64, 16.0, 16.0, bold=True)
             parts.append(
-                f'  {_render_text_lines([highlight], cx + card_w / 2, y0 + total_h - 25, hl_size, 18, palette["primary"], "bold", "middle")}'
+                f'  {_render_text_lines([hl_text], cx + card_w / 2, y0 + total_h - 25, hl_size, 18, palette["primary"], "bold", "middle")}'
             )
     parts.append("</g>")
     return "\n".join(parts)
@@ -628,83 +966,159 @@ def _render_minimal_card(
     highlight: str | None = None,
 ) -> str:
     """Swiss-minimal scientific card: pure white body, hairline border, sharp corners."""
+    badge_text, badge_sz = _fit_single_line(num, 34.0, 16.0, 12.0, bold=True)
     parts = [
         f'<g id="{group_id}" data-pptx-bounds="{int(x)} {int(y)} {int(w)} {int(h)}">',
         f'  <rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" '
         f'fill="{palette["paper"]}" stroke="{palette["rule_light"]}" stroke-width="1.2"/>',
         f'  <rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="3.5" fill="{accent}"/>',
         f'  <rect x="{x + 24:.1f}" y="{y + 24:.1f}" width="38" height="30" fill="{soft_bg}"/>',
-        f'  {_render_text_lines([num], x + 43, y + 45, 16, 20, accent, "bold", "middle")}',
+        f'  {_render_text_lines([badge_text], x + 43, y + 45, badge_sz, 20, accent, "bold", "middle")}',
     ]
-    t_size = _fit_single_line_font(title, w - 96, 21.5, 17)
+
+    title_w = max(80.0, w - 100.0)
+    if _text_width_px(title.strip(), 18.0, bold=True) <= title_w:
+        t_size = _fit_single_line_font(title.strip(), title_w, 21.5, 18.0, bold=True)
+        title_lines = [title.strip()]
+        title_y = y + 46.0
+        title_lh = 26.0
+        divider_y = y + 72.0
+    else:
+        title_lines, t_size = _fit_wrapped_lines(
+            title,
+            title_w,
+            max_lines=2,
+            max_size=19.5,
+            min_size=16.5,
+            bold=True,
+        )
+        title_lh = round(t_size * 1.32, 1)
+        title_y = y + 38.0 if len(title_lines) == 2 else y + 46.0
+        divider_y = (
+            max(y + 72.0, title_y + (len(title_lines) - 1) * title_lh + t_size * 0.35 + 10.0)
+        )
+
     parts.append(
-        f'  {_render_text_lines([title], x + 76, y + 46, t_size, 26, palette["text"], "bold")}'
+        f'  {_render_text_lines(title_lines, x + 76, title_y, t_size, title_lh, palette["text"], "bold")}'
     )
     parts.append(
-        f'  <line x1="{x + 24:.1f}" y1="{y + 72:.1f}" x2="{x + w - 24:.1f}" y2="{y + 72:.1f}" '
+        f'  <line x1="{x + 24:.1f}" y1="{divider_y:.1f}" x2="{x + w - 24:.1f}" y2="{divider_y:.1f}" '
         f'stroke="{palette["rule_light"]}" stroke-width="1"/>'
     )
 
-    inner_top = y + 104
-    inner_bottom = y + h - (64 if highlight else 20)
-    inner_x = x + 24
-    inner_w = w - 48
+    hl_lines: list[str] = []
+    hl_sz = 16.0
+    bar_h = 0.0
+    bar_y = y + h - 16.0
+    if highlight:
+        hl_text_w = max(80.0, w - 64.0)
+        if _text_width_px(highlight.strip(), 16.0, bold=True) <= hl_text_w:
+            hl_sz = _fit_single_line_font(highlight.strip(), hl_text_w, 16.5, 16.0, bold=True)
+            hl_lines = [highlight.strip()]
+            bar_h = 38.0
+        else:
+            hl_lines, hl_sz = _fit_wrapped_lines(
+                highlight,
+                hl_text_w,
+                max_lines=2,
+                max_size=16.0,
+                min_size=16.0,
+                bold=True,
+            )
+            bar_h = 56.0 if len(hl_lines) >= 2 else 38.0
+        bar_y = y + h - bar_h - 16.0
+
+    inner_top = divider_y + 30.0
+    inner_bottom = (bar_y - 14.0) if highlight else (y + h - 20.0)
+    inner_x = x + 24.0
+    inner_w = w - 48.0
 
     if body_text:
-        b_lines = wrap_text(body_text, inner_w, 19)
-        max_lines = max(1, int((inner_bottom - inner_top) // 31))
-        parts.append(
-            f'  {_render_text_lines(b_lines[:max_lines], inner_x, inner_top + 6, 19, 31, palette["text"])}'
-        )
+        body_font = 18.5
+        body_lh = 30.0
+        body_y = inner_top + 4.0
+        max_lines = _avail_lines(body_y, inner_bottom, body_lh, body_font)
+        if max_lines > 0:
+            b_lines = _wrap_and_clamp(body_text, inner_w, body_font, max_lines)
+            parts.append(
+                f'  {_render_text_lines(b_lines, inner_x, body_y, body_font, body_lh, palette["text"])}'
+            )
     elif bullets:
         cur_y = inner_top
-        font_sz = 18.5 if len(bullets) <= 3 else 17.0
-        line_h = font_sz * 1.5
-        item_gap = 18.0 if len(bullets) <= 3 else 12.0
+        font_sz = 18.0 if len(bullets) <= 3 else 16.5
+        line_h = round(font_sz * 1.48, 1)
+        item_gap = 16.0 if len(bullets) <= 3 else 10.0
         for idx, item in enumerate(bullets):
-            if cur_y + line_h > inner_bottom:
+            if _avail_lines(cur_y, inner_bottom, line_h, font_sz) <= 0:
                 break
             head, body = _split_heading_body(item)
             if head:
-                parts.append(
-                    f'  <rect x="{inner_x:.1f}" y="{cur_y - font_sz * 0.72:.1f}" width="3.5" height="{font_sz * 0.90:.1f}" fill="{accent}"/>'
+                head_lines, h_sz = _fit_wrapped_lines(
+                    head,
+                    inner_w - 16.0,
+                    max_lines=2,
+                    max_size=font_sz + 0.5,
+                    min_size=16.0,
+                    bold=True,
                 )
-                h_sz = _fit_single_line_font(head, inner_w - 16, font_sz + 0.5, 16)
+                head_lh = round(h_sz * 1.38, 1)
+                head_avail = _avail_lines(cur_y, inner_bottom, head_lh, h_sz)
+                if head_avail <= 0:
+                    break
+                if len(head_lines) > head_avail:
+                    head_lines = _wrap_and_clamp(
+                        head,
+                        inner_w - 16.0,
+                        h_sz,
+                        head_avail,
+                        bold=True,
+                    )
+                bar_height = (len(head_lines) - 1) * head_lh + h_sz * 0.90
                 parts.append(
-                    f'  {_render_text_lines([head], inner_x + 14, cur_y, h_sz, line_h, palette["text"], "bold")}'
+                    f'  <rect x="{inner_x:.1f}" y="{cur_y - h_sz * 0.72:.1f}" width="3.5" height="{bar_height:.1f}" fill="{accent}"/>'
                 )
-                cur_y += line_h - 1
-                remaining = max(1, int((inner_bottom - cur_y) // line_h))
-                b_lines = wrap_text(body, inner_w - 14, font_sz)[:remaining]
                 parts.append(
-                    f'  {_render_text_lines(b_lines, inner_x + 14, cur_y, font_sz, line_h, palette["muted"])}'
+                    f'  {_render_text_lines(head_lines, inner_x + 14, cur_y, h_sz, head_lh, palette["text"], "bold")}'
                 )
-                cur_y += len(b_lines) * line_h
+                cur_y += len(head_lines) * head_lh
+                remaining = _avail_lines(cur_y, inner_bottom, line_h, font_sz)
+                if remaining > 0 and body:
+                    b_lines = _wrap_and_clamp(body, inner_w - 14.0, font_sz, remaining)
+                    parts.append(
+                        f'  {_render_text_lines(b_lines, inner_x + 14, cur_y, font_sz, line_h, palette["muted"])}'
+                    )
+                    cur_y += len(b_lines) * line_h
             else:
+                remaining = _avail_lines(cur_y, inner_bottom, line_h, font_sz)
+                if remaining <= 0:
+                    break
                 parts.append(
                     f'  <circle cx="{inner_x + 5:.1f}" cy="{cur_y - font_sz * 0.34:.1f}" r="3.5" fill="{accent}"/>'
                 )
-                remaining = max(1, int((inner_bottom - cur_y) // line_h))
-                b_lines = wrap_text(item, inner_w - 20, font_sz)[:remaining]
+                b_lines = _wrap_and_clamp(item, inner_w - 20.0, font_sz, remaining)
                 parts.append(
                     f'  {_render_text_lines(b_lines, inner_x + 18, cur_y, font_sz, line_h, palette["text"])}'
                 )
                 cur_y += len(b_lines) * line_h
-            if idx < len(bullets) - 1 and cur_y + item_gap < inner_bottom:
-                parts.append(
-                    f'  <line x1="{inner_x:.1f}" y1="{cur_y - line_h * 0.55:.1f}" x2="{inner_x + inner_w:.1f}" y2="{cur_y - line_h * 0.55:.1f}" '
-                    f'stroke="{palette["rule"]}" stroke-width="0.7" stroke-dasharray="3 3"/>'
-                )
-                cur_y += item_gap
 
-    if highlight:
-        bar_y = y + h - 54
+            if idx < len(bullets) - 1:
+                next_y = cur_y + item_gap
+                if _avail_lines(next_y, inner_bottom, line_h, font_sz) > 0:
+                    div_y = cur_y - line_h * 0.42
+                    parts.append(
+                        f'  <line x1="{inner_x:.1f}" y1="{div_y:.1f}" x2="{inner_x + inner_w:.1f}" y2="{div_y:.1f}" '
+                        f'stroke="{palette["rule"]}" stroke-width="0.7" stroke-dasharray="3 3"/>'
+                    )
+                    cur_y = next_y
+
+    if highlight and hl_lines:
         parts.append(
-            f'  <rect x="{x + 18:.1f}" y="{bar_y:.1f}" width="{w - 36:.1f}" height="38" fill="{soft_bg}"/>'
+            f'  <rect x="{x + 18:.1f}" y="{bar_y:.1f}" width="{w - 36:.1f}" height="{bar_h:.1f}" fill="{soft_bg}"/>'
         )
-        hl_sz = _fit_single_line_font(highlight, w - 60, 17, 14.5)
+        hl_lh = 21.0
+        hl_y = (bar_y + 25.0) if len(hl_lines) == 1 else (bar_y + 23.0)
         parts.append(
-            f'  {_render_text_lines([highlight], x + w / 2, bar_y + 25, hl_sz, 20, accent, "bold", "middle")}'
+            f'  {_render_text_lines(hl_lines, x + w / 2, hl_y, hl_sz, hl_lh, accent, "bold", "middle")}'
         )
 
     parts.append("</g>")
@@ -727,6 +1141,7 @@ def _render_toc(slide: SlideSpec, palette: dict[str, str]) -> str:
     col_gap = 72.0
     col_w = (total_w - col_gap * (cols - 1)) / cols
     row_h = min(156.0, total_h / max(1, rows))
+    text_w = max(120.0, col_w - 108.0)
 
     parts = [f'<g id="toc-grid" data-pptx-bounds="{int(x0)} {int(y0)} {int(total_w)} {int(rows * row_h)}">']
     for idx, item in enumerate(items[:6]):
@@ -735,8 +1150,8 @@ def _render_toc(slide: SlideSpec, palette: dict[str, str]) -> str:
         cx = x0 + col * (col_w + col_gap)
         ry = y0 + row * row_h
         num = item.get("num") or f"{idx + 1:02d}"
-        title = item.get("title") or ""
-        subtitle = item.get("subtitle") or ""
+        title = (item.get("title") or "").strip()
+        subtitle = (item.get("subtitle") or "").strip()
 
         parts.append(
             f'  {_render_text_lines([num], cx + 8, ry + 54, 40, 44, palette["primary"], "bold")}'
@@ -745,17 +1160,40 @@ def _render_toc(slide: SlideSpec, palette: dict[str, str]) -> str:
             f'  <line x1="{cx + 80:.1f}" y1="{ry + 20:.1f}" x2="{cx + 80:.1f}" y2="{ry + 68:.1f}" '
             f'stroke="{palette["rule"]}" stroke-width="1.4"/>'
         )
-        t_sz = _fit_single_line_font(title, col_w - 104, 24, 18)
-        parts.append(
-            f'  {_render_text_lines([title], cx + 100, ry + 44, t_sz, 28, palette["text"], "bold")}'
-        )
-        if subtitle:
-            sub_lines = wrap_text(subtitle, col_w - 104, 16.5)[:1]
-            parts.append(
-                f'  {_render_text_lines(sub_lines, cx + 100, ry + 72, 16.5, 22, palette["muted"])}'
+        if _text_width_px(title, 19.0, bold=True) <= text_w:
+            t_sz = _fit_single_line_font(title, text_w, 24.0, 19.0, bold=True)
+            title_lines = [title]
+            title_y = ry + 44.0
+            title_lh = 28.0
+            sub_y = ry + 74.0
+        else:
+            title_lines, t_sz = _fit_wrapped_lines(
+                title,
+                text_w,
+                max_lines=2,
+                max_size=21.0,
+                min_size=17.5,
+                bold=True,
             )
+            title_lh = round(t_sz * 1.32, 1)
+            title_y = ry + 36.0 if len(title_lines) == 2 else ry + 44.0
+            sub_y = title_y + (len(title_lines) - 1) * title_lh + t_sz * 0.35 + 24.0
+
         parts.append(
-            f'  <line x1="{cx:.1f}" y1="{ry + row_h - 14:.1f}" x2="{cx + col_w:.1f}" y2="{ry + row_h - 14:.1f}" '
+            f'  {_render_text_lines(title_lines, cx + 100, title_y, t_sz, title_lh, palette["text"], "bold")}'
+        )
+        div_y = ry + row_h - 14.0
+        if subtitle:
+            sub_sz = 16.5
+            sub_lh = 22.0
+            max_sub_lines = min(2, _avail_lines(sub_y, div_y - 6.0, sub_lh, sub_sz))
+            if max_sub_lines > 0:
+                sub_lines = _wrap_and_clamp(subtitle, text_w, sub_sz, max_sub_lines)
+                parts.append(
+                    f'  {_render_text_lines(sub_lines, cx + 100, sub_y, sub_sz, sub_lh, palette["muted"])}'
+                )
+        parts.append(
+            f'  <line x1="{cx:.1f}" y1="{div_y:.1f}" x2="{cx + col_w:.1f}" y2="{div_y:.1f}" '
             f'stroke="{palette["rule"]}" stroke-width="0.9"/>'
         )
     parts.append("</g>")
@@ -764,19 +1202,34 @@ def _render_toc(slide: SlideSpec, palette: dict[str, str]) -> str:
 
 def _render_section(slide: SlideSpec, palette: dict[str, str]) -> str:
     chap = slide.chapter_num or "01"
-    guide = slide.key_message or slide.subtitle or ""
+    guide = (slide.key_message or slide.subtitle or "").strip()
+    title_lines, title_sz = _fit_wrapped_lines(
+        slide.title,
+        810.0,
+        max_lines=2,
+        max_size=40.0,
+        min_size=28.0,
+        bold=True,
+    )
+    title_lh = round(title_sz * 1.30, 1)
+    title_y = 326.0 if len(title_lines) == 1 else 306.0
+    div_y = title_y + (len(title_lines) - 1) * title_lh + title_sz * 0.35 + 24.0
+    guide_y = div_y + 42.0
+
     parts = [
-        '<g id="section-hero" data-pptx-bounds="82 220 1116 320">',
+        '<g id="section-hero" data-pptx-bounds="82 220 1116 340">',
         f'  <rect x="82" y="250" width="6" height="220" fill="{palette["primary"]}"/>',
         f'  {_render_text_lines([chap], 124, 344, 72, 76, palette["primary_mid"], "bold")}',
-        f'  {_render_text_lines(wrap_text(slide.title, 820, 40)[:2], 270, 326, 40, 52, palette["primary"], "bold")}',
-        f'  <line x1="270" y1="366" x2="1080" y2="366" stroke="{palette["rule"]}" stroke-width="1.2"/>',
+        f'  {_render_text_lines(title_lines, 270, title_y, title_sz, title_lh, palette["primary"], "bold")}',
+        f'  <line x1="270" y1="{div_y:.1f}" x2="1080" y2="{div_y:.1f}" stroke="{palette["rule"]}" stroke-width="1.2"/>',
     ]
     if guide:
-        g_lines = wrap_text(guide, 800, 22)[:3]
-        parts.append(
-            f'  {_render_text_lines(g_lines, 270, 412, 22, 34, palette["muted"])}'
-        )
+        max_g_lines = min(3, _avail_lines(guide_y, 550.0, 32.0, 22.0))
+        if max_g_lines > 0:
+            g_lines = _wrap_and_clamp(guide, 800.0, 22.0, max_g_lines)
+            parts.append(
+                f'  {_render_text_lines(g_lines, 270, guide_y, 22, 32, palette["muted"])}'
+            )
     parts.append("</g>")
     return "\n".join(parts)
 
@@ -835,25 +1288,28 @@ def _render_numbered_rows(slide: SlideSpec, palette: dict[str, str]) -> str:
         parts.append(
             f'  {_render_text_lines([f"{i + 1:02d}"], x0 + 22, ry + 40, 19, 22, palette["primary"], "bold", "middle")}'
         )
+        div_y = ry + row_h - 6.0
         if head:
-            h_sz = _fit_single_line_font(head, 230, 19.5, 16)
+            head_text, h_sz = _fit_single_line(head, 224.0, 19.5, 16.0, bold=True)
             parts.append(
-                f'  {_render_text_lines([head], x0 + 64, ry + 39, h_sz, 24, palette["text"], "bold")}'
+                f'  {_render_text_lines([head_text], x0 + 64, ry + 39, h_sz, 24, palette["text"], "bold")}'
             )
-            b_lines = wrap_text(body, total_w - 310, 18.5)[:2]
+            max_lines = min(2, max(1, _avail_lines(ry + 27.0, div_y - 4.0, 26.0, 18.5)))
+            b_lines = _wrap_and_clamp(body, total_w - 318.0, 18.5, max_lines)
             start_y = ry + 39 if len(b_lines) == 1 else ry + 27
             parts.append(
                 f'  {_render_text_lines(b_lines, x0 + 300, start_y, 18.5, 26, palette["muted"])}'
             )
         else:
-            b_lines = wrap_text(item, total_w - 80, 19)[:2]
+            max_lines = min(2, max(1, _avail_lines(ry + 27.0, div_y - 4.0, 27.0, 19.0)))
+            b_lines = _wrap_and_clamp(item, total_w - 86.0, 19.0, max_lines)
             start_y = ry + 39 if len(b_lines) == 1 else ry + 27
             parts.append(
                 f'  {_render_text_lines(b_lines, x0 + 64, start_y, 19, 27, palette["text"])}'
             )
         if i < n - 1:
             parts.append(
-                f'  <line x1="{x0:.1f}" y1="{ry + row_h - 6:.1f}" x2="{x0 + total_w:.1f}" y2="{ry + row_h - 6:.1f}" '
+                f'  <line x1="{x0:.1f}" y1="{div_y:.1f}" x2="{x0 + total_w:.1f}" y2="{div_y:.1f}" '
                 f'stroke="{palette["rule"]}" stroke-width="0.9"/>'
             )
     parts.append("</g>")
@@ -930,28 +1386,67 @@ def _render_roadmap(slide: SlideSpec, palette: dict[str, str]) -> str:
         parts.append(
             f'  <rect x="{cx:.1f}" y="{y0:.1f}" width="{card_w:.1f}" height="44" fill="{palette["primary"]}"/>'
         )
+        badge_text, badge_sz = _fit_single_line(badge, card_w - 24.0, 17.5, 14.0, bold=True)
         parts.append(
-            f'  {_render_text_lines([badge], cx + card_w / 2, y0 + 29, 17.5, 22, "#FFFFFF", "bold", "middle")}'
+            f'  {_render_text_lines([badge_text], cx + card_w / 2, y0 + 29, badge_sz, 22, "#FFFFFF", "bold", "middle")}'
         )
-        h_size = _fit_single_line_font(heading, card_w - 32, 21.5, 17)
+        head_w = max(80.0, card_w - 36.0)
+        if _text_width_px(heading.strip(), 17.5, bold=True) <= head_w:
+            h_size = _fit_single_line_font(heading.strip(), head_w, 21.5, 17.5, bold=True)
+            h_lines = [heading.strip()]
+            h_y = y0 + 94.0
+            h_lh = 28.0
+            div_y = y0 + 112.0
+        else:
+            h_lines, h_size = _fit_wrapped_lines(
+                heading,
+                head_w,
+                max_lines=2,
+                max_size=19.5,
+                min_size=16.5,
+                bold=True,
+            )
+            h_lh = round(h_size * 1.32, 1)
+            h_y = y0 + 82.0 if len(h_lines) == 2 else y0 + 94.0
+            div_y = max(y0 + 112.0, h_y + (len(h_lines) - 1) * h_lh + h_size * 0.35 + 10.0)
         parts.append(
-            f'  {_render_text_lines([heading], cx + 18, y0 + 94, h_size, 28, palette["text"], "bold")}'
+            f'  {_render_text_lines(h_lines, cx + 18, h_y, h_size, h_lh, palette["text"], "bold")}'
         )
         parts.append(
-            f'  <line x1="{cx + 18:.1f}" y1="{y0 + 112:.1f}" x2="{cx + card_w - 18:.1f}" y2="{y0 + 112:.1f}" '
+            f'  <line x1="{cx + 18:.1f}" y1="{div_y:.1f}" x2="{cx + card_w - 18:.1f}" y2="{div_y:.1f}" '
             f'stroke="{palette["rule"]}" stroke-width="0.9"/>'
         )
-        b_lines = wrap_text(body, card_w - 36, 18.0)[:6]
-        parts.append(
-            f'  {_render_text_lines(b_lines, cx + 18, y0 + 148, 18.0, 29, palette["muted"])}'
-        )
+        hl_lines: list[str] = []
+        hl_sz = 16.0
+        bar_h = 0.0
+        bar_y = y0 + total_h - 16.0
         if highlight:
-            parts.append(
-                f'  <rect x="{cx + 14:.1f}" y="{y0 + total_h - 58:.1f}" width="{card_w - 28:.1f}" height="42" fill="{palette["primary_soft"]}"/>'
+            hl_w = max(60.0, card_w - 44.0)
+            hl_lines, hl_sz = _fit_wrapped_lines(
+                highlight,
+                hl_w,
+                max_lines=2,
+                max_size=16.0,
+                min_size=16.0,
+                bold=True,
             )
-            hl_sz = _fit_single_line_font(highlight, card_w - 44, 16, 14)
+            bar_h = 56.0 if len(hl_lines) >= 2 else 42.0
+            bar_y = y0 + total_h - bar_h - 16.0
+        body_y = div_y + 34.0
+        body_bottom = (bar_y - 12.0) if highlight else (y0 + total_h - 18.0)
+        max_body_lines = _avail_lines(body_y, body_bottom, 28.0, 18.0)
+        if max_body_lines > 0 and body:
+            b_lines = _wrap_and_clamp(body, card_w - 36.0, 18.0, max_body_lines)
             parts.append(
-                f'  {_render_text_lines([highlight], cx + card_w / 2, y0 + total_h - 31, hl_sz, 20, palette["primary"], "bold", "middle")}'
+                f'  {_render_text_lines(b_lines, cx + 18, body_y, 18.0, 28, palette["muted"])}'
+            )
+        if highlight and hl_lines:
+            parts.append(
+                f'  <rect x="{cx + 14:.1f}" y="{bar_y:.1f}" width="{card_w - 28:.1f}" height="{bar_h:.1f}" fill="{palette["primary_soft"]}"/>'
+            )
+            hl_y = (bar_y + 27.0) if len(hl_lines) == 1 else (bar_y + 23.0)
+            parts.append(
+                f'  {_render_text_lines(hl_lines, cx + card_w / 2, hl_y, hl_sz, 21.0, palette["primary"], "bold", "middle")}'
             )
         parts.append("</g>")
 
@@ -1016,29 +1511,35 @@ def _render_native_table_stub(slide: SlideSpec, palette: dict[str, str]) -> str:
 def _render_references(slide: SlideSpec, palette: dict[str, str]) -> str:
     refs = slide.bullets[:6]
     n = max(1, len(refs))
-    x0, y0, total_w, total_h = 36.0, 160.0, 1208.0, 456.0
+    x0, y0, total_w, total_h = 36.0, 148.0, 1208.0, 498.0
     row_h = min(144.0, total_h / n)
     font_sz = 17.5 if n <= 4 else 16.0
-    line_h = font_sz * 1.52
+    line_h = round(font_sz * 1.48, 1) if n <= 4 else 22.0
+    text_w = total_w - 78.0
 
-    parts = [f'<g id="verified-references" data-pptx-bounds="{int(x0)} {int(y0)} {int(total_w)} {int(n * row_h)}">']
+    parts = [f'<g id="verified-references" data-pptx-bounds="{int(x0)} {int(y0)} {int(total_w)} {int(round(n * row_h))}">']
     for i, ref in enumerate(refs):
         ry = y0 + i * row_h
         clean_ref = re.sub(r"^\[\d+\]\s*", "", ref.strip())
+        badge_y = ry + (12.0 if n <= 4 else 8.0)
+        badge_h = 30.0 if n <= 4 else 26.0
         parts.append(
-            f'  <rect x="{x0:.1f}" y="{ry + 14:.1f}" width="44" height="32" fill="{palette["primary_tint"]}"/>'
+            f'  <rect x="{x0:.1f}" y="{badge_y:.1f}" width="44" height="{badge_h:.1f}" fill="{palette["primary_tint"]}"/>'
         )
         parts.append(
-            f'  {_render_text_lines([f"[{i + 1}]"], x0 + 22, ry + 36, 16.5, 20, palette["primary"], "bold", "middle")}'
+            f'  {_render_text_lines([f"[{i + 1}]"], x0 + 22, badge_y + badge_h * 0.70, 16.0, 20, palette["primary"], "bold", "middle")}'
         )
-        max_lines = max(1, int((row_h - 24) // line_h))
-        ref_lines = wrap_text(clean_ref, total_w - 72, font_sz)[:max_lines]
+        first_y = ry + (28.0 if n <= 4 else 23.0)
+        div_y = ry + row_h - 5.0
+        bottom_limit = (div_y - 4.0) if i < n - 1 else (ry + row_h - 5.0)
+        max_lines = max(1, _avail_lines(first_y, bottom_limit, line_h, font_sz))
+        ref_lines = _wrap_and_clamp(clean_ref, text_w, font_sz, max_lines)
         parts.append(
-            f'  {_render_text_lines(ref_lines, x0 + 62, ry + 36, font_sz, line_h, palette["text"])}'
+            f'  {_render_text_lines(ref_lines, x0 + 62, first_y, font_sz, line_h, palette["text"])}'
         )
         if i < n - 1:
             parts.append(
-                f'  <line x1="{x0:.1f}" y1="{ry + row_h - 8:.1f}" x2="{x0 + total_w:.1f}" y2="{ry + row_h - 8:.1f}" '
+                f'  <line x1="{x0:.1f}" y1="{div_y:.1f}" x2="{x0 + total_w:.1f}" y2="{div_y:.1f}" '
                 f'stroke="{palette["rule_light"]}" stroke-width="1"/>'
             )
     parts.append("</g>")
@@ -1051,10 +1552,48 @@ def _render_cover(
     palette: dict[str, str],
 ) -> str:
     """Centered dignified academic cover without boxy clutter."""
-    eyebrow = slide.section_label or "学术文献汇报  ·  ACADEMIC REPORT"
-    title_sz = _fit_single_line_font(slide.title, 1140, 54, 34)
-    sub_text = slide.subtitle or ""
-    sub_sz = _fit_single_line_font(sub_text, 1080, 25, 18)
+    eyebrow_raw = slide.section_label or "学术文献汇报  ·  ACADEMIC REPORT"
+    eyebrow_text, eyebrow_sz = _fit_single_line(
+        eyebrow_raw,
+        1120.0,
+        17.0,
+        16.0,
+        bold=True,
+        letter_spacing=3.0,
+    )
+
+    title_raw = slide.title.strip()
+    if _text_width_px(title_raw, 38.0, bold=True) <= 1120.0:
+        title_sz = _fit_single_line_font(title_raw, 1120.0, 54.0, 38.0, bold=True)
+        title_lines = [title_raw]
+    else:
+        title_lines, title_sz = _fit_wrapped_lines(
+            title_raw,
+            1120.0,
+            max_lines=2,
+            max_size=42.0,
+            min_size=28.0,
+            bold=True,
+        )
+    title_lh = round(title_sz * 1.28, 1)
+
+    sub_raw = (slide.subtitle or "").strip()
+    sub_lines: list[str] = []
+    sub_sz = 25.0
+    sub_lh = 32.0
+    if sub_raw:
+        if _text_width_px(sub_raw, 20.0) <= 1080.0:
+            sub_sz = _fit_single_line_font(sub_raw, 1080.0, 25.0, 20.0)
+            sub_lines = [sub_raw]
+        else:
+            sub_lines, sub_sz = _fit_wrapped_lines(
+                sub_raw,
+                1080.0,
+                max_lines=2,
+                max_size=22.0,
+                min_size=17.0,
+            )
+        sub_lh = round(sub_sz * 1.38, 1)
 
     meta_parts: list[str] = []
     presenter = slide.author or institution.presenter
@@ -1065,21 +1604,57 @@ def _render_cover(
     date_str = slide.date or datetime.now().strftime("%Y年%m月")
     meta_parts.append(date_str)
     meta_line = "   |   ".join(meta_parts)
+    if _text_width_px(meta_line, 16.0) <= 1080.0:
+        meta_sz = _fit_single_line_font(meta_line, 1080.0, 21.0, 16.0)
+        meta_lines = [meta_line]
+    else:
+        meta_lines, meta_sz = _fit_wrapped_lines(
+            meta_line,
+            1080.0,
+            max_lines=2,
+            max_size=18.5,
+            min_size=16.0,
+        )
+    meta_lh = round(meta_sz * 1.42, 1)
+
+    if len(title_lines) == 1 and len(sub_lines) <= 1 and len(meta_lines) == 1:
+        eyebrow_y = 218.0
+        title_y = 304.0
+        sub_y = 362.0
+        bar_y = 406.0
+        meta_y = 496.0
+    else:
+        extra_lines = (len(title_lines) - 1) + max(0, len(sub_lines) - 1) + (len(meta_lines) - 1)
+        eyebrow_y = 186.0 if extra_lines >= 2 else 204.0
+        title_y = eyebrow_y + 24.0 + title_sz * 1.02
+        title_bottom = title_y + (len(title_lines) - 1) * title_lh + title_sz * 0.35
+        if sub_lines:
+            sub_y = title_bottom + 24.0 + sub_sz * 0.85
+            content_bottom = sub_y + (len(sub_lines) - 1) * sub_lh + sub_sz * 0.35
+        else:
+            sub_y = title_bottom
+            content_bottom = title_bottom
+        bar_y = content_bottom + 28.0
+        meta_y = min(bar_y + 62.0, 620.0 - (len(meta_lines) - 1) * meta_lh - meta_sz * 0.4)
+
+    bounds_top = max(84, int(eyebrow_y - eyebrow_sz * 0.85 - 12))
+    meta_bottom = meta_y + (len(meta_lines) - 1) * meta_lh + meta_sz * 0.4
+    bounds_h = min(650 - bounds_top, max(340, int(meta_bottom - bounds_top + 18)))
 
     parts = [
-        '<g id="cover-hero" data-pptx-bounds="70 190 1140 340">',
-        f'  {_render_text_lines([eyebrow], 640, 218, 17, 22, palette["primary"], "bold", "middle", FONT_SANS, 4.0)}',
-        f'  {_render_text_lines([slide.title], 640, 304, title_sz, 60, palette["text"], "bold", "middle")}',
+        f'<g id="cover-hero" data-pptx-bounds="56 {bounds_top} 1168 {bounds_h}">',
+        f'  {_render_text_lines([eyebrow_text], 640, eyebrow_y, eyebrow_sz, 22, palette["primary"], "bold", "middle", FONT_SANS, 3.0)}',
+        f'  {_render_text_lines(title_lines, 640, title_y, title_sz, title_lh, palette["text"], "bold", "middle")}',
     ]
-    if sub_text:
+    if sub_lines:
         parts.append(
-            f'  {_render_text_lines([sub_text], 640, 362, sub_sz, 32, palette["muted"], "normal", "middle")}'
+            f'  {_render_text_lines(sub_lines, 640, sub_y, sub_sz, sub_lh, palette["muted"], "normal", "middle")}'
         )
     parts.append(
-        f'  <rect x="568" y="406" width="144" height="3.5" fill="{palette["primary"]}"/>'
+        f'  <rect x="568" y="{bar_y:.1f}" width="144" height="3.5" fill="{palette["primary"]}"/>'
     )
     parts.append(
-        f'  {_render_text_lines([meta_line], 640, 496, _fit_single_line_font(meta_line, 1040, 21, 16), 28, palette["text"], "normal", "middle")}'
+        f'  {_render_text_lines(meta_lines, 640, meta_y, meta_sz, meta_lh, palette["text"], "normal", "middle")}'
     )
     parts.append("</g>")
     return "\n".join(parts)
@@ -1090,13 +1665,38 @@ def _render_closing(
     institution: InstitutionProfile,
     palette: dict[str, str],
 ) -> str:
-    main_text = slide.subtitle or "感谢聆听 · 敬请批评指正"
-    main_sz = _fit_single_line_font(main_text, 1020, 46, 30)
+    main_raw = (slide.subtitle or "感谢聆听 · 敬请批评指正").strip()
+    if _text_width_px(main_raw, 32.0, bold=True) <= 1060.0:
+        main_sz = _fit_single_line_font(main_raw, 1060.0, 46.0, 32.0, bold=True)
+        main_lines = [main_raw]
+    else:
+        main_lines, main_sz = _fit_wrapped_lines(
+            main_raw,
+            1060.0,
+            max_lines=2,
+            max_size=38.0,
+            min_size=26.0,
+            bold=True,
+        )
+    main_lh = round(main_sz * 1.28, 1)
+
+    if len(main_lines) == 1:
+        main_y = 326.0
+        bar_y = 364.0
+        en_y = 410.0
+    else:
+        main_y = 286.0
+        main_bottom = main_y + (len(main_lines) - 1) * main_lh + main_sz * 0.35
+        bar_y = main_bottom + 24.0
+        en_y = bar_y + 44.0
+
+    hero_top = max(140, int(main_y - main_sz * 0.85 - 14))
+    hero_bottom = int(en_y + 20 * 0.4 + 14)
     parts = [
-        '<g id="closing-hero" data-pptx-bounds="120 270 1040 165">',
-        f'  {_render_text_lines([main_text], 640, 330, main_sz, 52, palette["primary"], "bold", "middle")}',
-        f'  <rect x="560" y="365" width="160" height="2.5" fill="{palette["primary"]}"/>',
-        f'  {_render_text_lines(["THANK YOU FOR YOUR ATTENTION & FEEDBACK"], 640, 412, 20, 26, palette["muted"], "normal", "middle")}',
+        f'<g id="closing-hero" data-pptx-bounds="80 {hero_top} 1120 {hero_bottom - hero_top}">',
+        f'  {_render_text_lines(main_lines, 640, main_y, main_sz, main_lh, palette["primary"], "bold", "middle")}',
+        f'  <rect x="560" y="{bar_y:.1f}" width="160" height="2.5" fill="{palette["primary"]}"/>',
+        f'  {_render_text_lines(["THANK YOU FOR YOUR ATTENTION & FEEDBACK"], 640, en_y, 20, 26, palette["muted"], "normal", "middle")}',
         "</g>",
     ]
 
@@ -1111,11 +1711,34 @@ def _render_closing(
         meta_items.append(contact)
     if meta_items:
         meta_line = "   |   ".join(meta_items)
+        est_single = _text_width_px(meta_line, 17.5)
+        box_w = min(1040.0, max(760.0, round(est_single + 72.0)))
+        box_x = round((1280.0 - box_w) / 2.0, 1)
+        meta_text_w = box_w - 48.0
+        if _text_width_px(meta_line, 16.0) <= meta_text_w:
+            meta_sz = _fit_single_line_font(meta_line, meta_text_w, 17.5, 16.0)
+            meta_lines = [meta_line]
+            box_h = 54.0
+            meta_lh = 22.0
+        else:
+            meta_lines, meta_sz = _fit_wrapped_lines(
+                meta_line,
+                meta_text_w,
+                max_lines=2,
+                max_size=16.5,
+                min_size=16.0,
+            )
+            box_h = 74.0 if len(meta_lines) >= 2 else 54.0
+            meta_lh = 24.0
+        box_y = max(472.0, float(hero_bottom + 24))
+        if box_y + box_h > 654.0:
+            box_y = 654.0 - box_h
+        text_y = (box_y + 34.0) if len(meta_lines) == 1 else (box_y + 30.0)
         parts.extend(
             [
-                '<g id="closing-meta" data-pptx-bounds="260 472 760 54">',
-                f'  <rect x="260" y="472" width="760" height="54" fill="{palette["surface"]}" stroke="{palette["rule_light"]}" stroke-width="1"/>',
-                f'  {_render_text_lines([meta_line], 640, 506, _fit_single_line_font(meta_line, 720, 17.5, 14.5), 22, palette["text"], "normal", "middle")}',
+                f'<g id="closing-meta" data-pptx-bounds="{int(box_x)} {int(box_y)} {int(box_w)} {int(box_h)}">',
+                f'  <rect x="{box_x:.1f}" y="{box_y:.1f}" width="{box_w:.1f}" height="{box_h:.1f}" fill="{palette["surface"]}" stroke="{palette["rule_light"]}" stroke-width="1"/>',
+                f'  {_render_text_lines(meta_lines, 640, text_y, meta_sz, meta_lh, palette["text"], "normal", "middle")}',
                 "</g>",
             ]
         )
@@ -1369,6 +1992,83 @@ def _run_script_in_process(script: Path, args: list[str]) -> subprocess.Complete
     )
 
 
+def _extract_quality_receipt(stdout: str) -> dict[str, Any] | None:
+    """Parse svg_quality_checker.py --receipt json stdout when present."""
+    raw = (stdout or "").strip()
+    if not raw:
+        return None
+    candidates = [raw]
+    for line in reversed(raw.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            candidates.append(stripped)
+            break
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict) and isinstance(parsed.get("blocking"), list):
+            return parsed
+    return None
+
+
+def _format_script_failure(label: str, proc: subprocess.CompletedProcess[str]) -> str:
+    """Format ppt-master script failure, surfacing JSON quality blocking errors first."""
+    receipt = _extract_quality_receipt(proc.stdout)
+    if receipt is not None:
+        blocking = receipt.get("blocking") or []
+        blocking_count = receipt.get("blocking_count", len(blocking))
+        warning_count = receipt.get("warning_count", 0)
+        files_checked = receipt.get("files_checked", "?")
+        status = receipt.get("status", "failed")
+        lines = [
+            f"ppt-master {label} failed (exit {proc.returncode}) "
+            f"[status={status}, blocking={blocking_count}, warnings={warning_count}, files={files_checked}]:"
+        ]
+        if blocking:
+            lines.append("Blocking errors:")
+            for item in blocking[:20]:
+                if not isinstance(item, dict):
+                    lines.append(f"  - {item}")
+                    continue
+                page = item.get("page") or item.get("file") or "<deck>"
+                rule = item.get("rule") or "unknown"
+                msg = item.get("message") or ""
+                hint = item.get("fix_hint") or ""
+                count = item.get("count")
+                count_suffix = f" (x{count})" if isinstance(count, int) and count > 1 else ""
+                entry = f"  - [{page}] {rule}{count_suffix}: {msg}"
+                if hint:
+                    entry += f" | fix_hint: {hint}"
+                lines.append(entry)
+            if len(blocking) > 20:
+                lines.append(f"  ... (+{len(blocking) - 20} more blocking error(s))")
+
+        summary_bits: list[str] = []
+        if receipt.get("report_path"):
+            summary_bits.append(f"report_path={receipt['report_path']}")
+        warn_summary = receipt.get("warning_summary")
+        if isinstance(warn_summary, list) and warn_summary:
+            top_warns = ", ".join(
+                f"{w.get('rule')}({w.get('count', 1)})"
+                for w in warn_summary[:5]
+                if isinstance(w, dict) and w.get("rule")
+            )
+            if top_warns:
+                summary_bits.append(f"warnings=[{top_warns}]")
+        if summary_bits:
+            lines.append("Summary: " + "; ".join(summary_bits))
+        if proc.stderr.strip():
+            lines.append(f"STDERR: {proc.stderr.strip()[-1000:]}")
+        return "\n".join(lines)
+
+    return (
+        f"ppt-master {label} failed (exit {proc.returncode}):\n"
+        f"STDOUT: {proc.stdout[-1500:]}\nSTDERR: {proc.stderr[-1500:]}"
+    )
+
+
 class PPTMasterBridge:
     """Orchestrates restrained template-based SVG generation and zero-clutter PPTX compilation."""
 
@@ -1436,10 +2136,7 @@ class PPTMasterBridge:
                 check=False,
             )
         if proc.returncode != 0:
-            raise RuntimeError(
-                f"ppt-master {label} failed (exit {proc.returncode}):\n"
-                f"STDOUT: {proc.stdout[-1500:]}\nSTDERR: {proc.stderr[-1500:]}"
-            )
+            raise RuntimeError(_format_script_failure(label, proc))
         return proc
 
     def _compile_workspace(
