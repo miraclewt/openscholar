@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  BankOutlined,
   BookOutlined,
   CheckCircleOutlined,
   ClearOutlined,
+  CloudDownloadOutlined,
   CompassOutlined,
   CopyOutlined,
   DeleteOutlined,
@@ -39,7 +41,6 @@ import {
   Spin,
   Switch,
   Table,
-  Tabs,
   Tag,
   Tooltip,
   Typography,
@@ -239,8 +240,13 @@ export default function App() {
       const res = await fetch("/api/check-update");
       const data = await res.json();
       setUpdateInfo(data);
+      if (data.pending_update?.saved_path) {
+        setDownloadedInstaller(data.pending_update);
+      }
       if (data.has_update) {
-        if (data.download_url && silent) {
+        if (data.pending_update?.saved_path && silent) {
+          msgApi.info(`新版本 ${data.latest_tag} 安装包已就绪，重启软件或前往「系统设置」即可自动完成更新`);
+        } else if (data.download_url && silent) {
           msgApi.info(`发现新版本 ${data.latest_tag}，可在系统设置「版本与更新」中一键下载安装`);
         } else if (!silent) {
           msgApi.info(`发现新版本 ${data.latest_tag}`);
@@ -266,7 +272,7 @@ export default function App() {
       });
       const data = await res.json();
       if (res.ok) {
-        msgApi.success("已启动新版本安装向导，当前程序即将自动关闭...");
+        msgApi.success("正在关闭当前程序并静默安装新版本，安装完成后将自动重启...");
       } else {
         msgApi.error(data.error || "启动失败");
       }
@@ -285,6 +291,7 @@ export default function App() {
           download_url: updateInfo?.download_url,
           asset_name: updateInfo?.asset_name,
           asset_size: updateInfo?.asset_size,
+          latest_version: updateInfo?.latest_version || updateInfo?.latest_tag,
         }),
       });
       const data = await res.json();
@@ -326,6 +333,14 @@ export default function App() {
       .catch(() => {
         msgApi.warning("后端服务连接失败，请确认 openscholar-studio 正在运行");
       });
+    fetch("/api/pending-update")
+      .then((r) => r.json())
+      .then((data) => {
+        if (data?.pending?.saved_path) {
+          setDownloadedInstaller(data.pending);
+        }
+      })
+      .catch(() => {});
     runUpdateCheck(true);
   }, [msgApi]);
 
@@ -1124,82 +1139,151 @@ export default function App() {
         )}
       </Layout>
 
-      {/* Unified Settings Drawer (BYOK Token + Universal University Branding) */}
-      <Drawer title="系统设置" open={settingsOpen} onClose={() => setSettingsOpen(false)} width={460}>
-        <Tabs
-          activeKey={settingsTab}
-          onChange={(k) => setSettingsTab(k as "llm" | "institution" | "cas")}
-          items={[
-            {
-              key: "llm",
-              label: "模型与外部 Token",
-              children: (
-                <Space direction="vertical" style={{ width: "100%" }} size={14}>
+      {/* Unified Settings Drawer (Spacious 2-Column Layout) */}
+      <Drawer
+        title="系统设置"
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        width={700}
+        styles={{
+          header: { padding: "16px 24px", borderBottom: "1px solid #e2e8f0" },
+          body: { padding: 0, background: "#f8fafc" },
+        }}
+      >
+        <div style={{ display: "flex", height: "100%", minHeight: 0 }}>
+          {/* Left Settings Navigation Rail */}
+          <div
+            style={{
+              width: 184,
+              flexShrink: 0,
+              background: "#ffffff",
+              borderRight: "1px solid #e2e8f0",
+              padding: "16px 12px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+            }}
+          >
+            {[
+              { key: "llm" as const, label: "模型配置", icon: <RobotOutlined /> },
+              { key: "institution" as const, label: "高校母版", icon: <BankOutlined /> },
+              { key: "cas" as const, label: "中科院分区", icon: <BookOutlined /> },
+              { key: "about" as const, label: "版本与更新", icon: <CloudDownloadOutlined />, dot: Boolean(updateInfo?.has_update) },
+            ].map((item) => (
+              <div
+                key={item.key}
+                className={`settings-nav-item${settingsTab === item.key ? " active" : ""}`}
+                onClick={() => setSettingsTab(item.key)}
+              >
+                <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  {item.icon}
+                  <span>{item.label}</span>
+                </span>
+                {item.dot && <Badge status="error" />}
+              </div>
+            ))}
+          </div>
+
+          {/* Right Settings Content Pane */}
+          <div style={{ flex: 1, minWidth: 0, overflowY: "auto", padding: "24px 28px" }}>
+            {settingsTab === "llm" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+                <div>
+                  <Title level={5} style={{ margin: 0 }}>模型与外部 Token</Title>
+                  <Text type="secondary" style={{ fontSize: 12.5 }}>
+                    配置用于检索规划与文献综合的兼容大语言模型接口。
+                  </Text>
+                </div>
+
+                <div className="settings-card" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
                   <div>
-                    <Text type="secondary" style={{ fontSize: 12 }}>服务商预设</Text>
+                    <span className="settings-field-label">服务商预设</span>
                     <Select
-                      style={{ width: "100%", marginTop: 4 }}
+                      style={{ width: "100%" }}
                       value={presetKey}
                       onChange={handlePresetChange}
                       options={Object.entries(LLM_PRESETS).map(([k, v]) => ({ value: k, label: v.label }))}
                     />
                   </div>
                   <div>
-                    <Text type="secondary" style={{ fontSize: 12 }}>API Base URL</Text>
-                    <Input value={llmCfg.base_url} onChange={(e) => setLlmCfg({ ...llmCfg, base_url: e.target.value })} />
+                    <span className="settings-field-label">API Base URL</span>
+                    <Input
+                      placeholder="https://api.deepseek.com/v1"
+                      value={llmCfg.base_url}
+                      onChange={(e) => setLlmCfg({ ...llmCfg, base_url: e.target.value })}
+                    />
                   </div>
                   <div>
-                    <Text type="secondary" style={{ fontSize: 12 }}>模型名称 (Model)</Text>
-                    <Input value={llmCfg.model} onChange={(e) => setLlmCfg({ ...llmCfg, model: e.target.value })} />
+                    <span className="settings-field-label">模型名称 (Model)</span>
+                    <Input
+                      placeholder="deepseek-chat"
+                      value={llmCfg.model}
+                      onChange={(e) => setLlmCfg({ ...llmCfg, model: e.target.value })}
+                    />
                   </div>
+                </div>
+
+                <div className="settings-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
                   <div>
-                    <Text type="secondary" style={{ fontSize: 12 }}>API Key / Token（仅保存在本机浏览器）</Text>
+                    <span className="settings-field-label">API Key / Token</span>
                     <Input.Password
                       value={llmCfg.api_key}
                       placeholder="sk-..."
                       onChange={(e) => setLlmCfg({ ...llmCfg, api_key: e.target.value })}
                     />
+                    <Text type="secondary" style={{ fontSize: 12, display: "block", marginTop: 6 }}>
+                      密钥仅保存在本机缓存目录与浏览器中，不会上传至第三方服务。
+                    </Text>
                   </div>
-                  <Button type="primary" block loading={testingLlm} onClick={handleTestLlm}>
-                    测试模型连通性
-                  </Button>
-                </Space>
-              ),
-            },
-            {
-              key: "institution",
-              label: "高校母版与校徽",
-              children: (
-                <Space direction="vertical" style={{ width: "100%" }} size={12}>
                   <div>
-                    <Text type="secondary" style={{ fontSize: 12 }}>高校预设（支持全部 985 / 顶尖 211 或通用模板）</Text>
+                    <Button type="primary" loading={testingLlm} onClick={handleTestLlm}>
+                      测试模型连通性
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {settingsTab === "institution" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+                <div>
+                  <Title level={5} style={{ margin: 0 }}>高校母版与校徽</Title>
+                  <Text type="secondary" style={{ fontSize: 12.5 }}>
+                    自定义组会汇报 PPTX 的院校主题色、校训、汇报人信息及校徽图标。
+                  </Text>
+                </div>
+
+                <div className="settings-card" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+                  <div>
+                    <span className="settings-field-label">高校预设</span>
                     <Select
                       showSearch
                       optionFilterProp="label"
-                      style={{ width: "100%", marginTop: 4 }}
-                      placeholder="搜索或选择高校预设 / 通用高校模板"
+                      style={{ width: "100%" }}
+                      placeholder="搜索或选择 985 / 顶尖 211 或通用高校模板"
                       onChange={handleUniversityPreset}
                       options={presets.map((p) => ({ value: p.id, label: p.university }))}
                     />
                   </div>
                   <div>
-                    <Text type="secondary" style={{ fontSize: 12 }}>学校名称</Text>
+                    <span className="settings-field-label">学校名称</span>
                     <Input
                       placeholder="输入任意大学名称（如：山东大学）"
                       value={institution.university}
                       onChange={(e) => setInstitution({ ...institution, university: e.target.value })}
                     />
                   </div>
-                  <div style={{ display: "flex", gap: 12 }}>
+                  <div style={{ display: "flex", gap: 16, alignItems: "flex-end" }}>
                     <div style={{ flex: 1 }}>
-                      <Text type="secondary" style={{ fontSize: 12 }}>学校英文名</Text>
+                      <span className="settings-field-label">学校英文名</span>
                       <Input
+                        placeholder="Academic Presentation"
                         value={institution.university_en || ""}
                         onChange={(e) => setInstitution({ ...institution, university_en: e.target.value })}
                       />
                     </div>
                     <div>
-                      <Text type="secondary" style={{ fontSize: 12, display: "block" }}>主题校色</Text>
+                      <span className="settings-field-label">主题校色</span>
                       <ColorPicker
                         value={institution.primary_color}
                         onChange={(_c, hex) => setInstitution({ ...institution, primary_color: hex })}
@@ -1208,170 +1292,238 @@ export default function App() {
                     </div>
                   </div>
                   <div>
-                    <Text type="secondary" style={{ fontSize: 12 }}>底部校训</Text>
-                    <Input value={institution.motto} onChange={(e) => setInstitution({ ...institution, motto: e.target.value })} />
+                    <span className="settings-field-label">底部校训</span>
+                    <Input
+                      placeholder="博学笃志 · 求实创新"
+                      value={institution.motto}
+                      onChange={(e) => setInstitution({ ...institution, motto: e.target.value })}
+                    />
                   </div>
-                  <div style={{ display: "flex", gap: 10 }}>
-                    <Input placeholder="汇报人" value={institution.presenter} onChange={(e) => setInstitution({ ...institution, presenter: e.target.value })} />
-                    <Input placeholder="指导教师" value={institution.advisor} onChange={(e) => setInstitution({ ...institution, advisor: e.target.value })} />
+                </div>
+
+                <div className="settings-card" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+                  <div>
+                    <span className="settings-field-label">汇报人</span>
+                    <Input
+                      placeholder="姓名（可选）"
+                      value={institution.presenter}
+                      onChange={(e) => setInstitution({ ...institution, presenter: e.target.value })}
+                    />
                   </div>
                   <div>
-                    <Text type="secondary" style={{ fontSize: 12, display: "block", marginBottom: 4 }}>
-                      校徽图片（可选，未上传则 PPT 中不显示校徽）
+                    <span className="settings-field-label">指导教师</span>
+                    <Input
+                      placeholder="导师姓名（可选）"
+                      value={institution.advisor}
+                      onChange={(e) => setInstitution({ ...institution, advisor: e.target.value })}
+                    />
+                  </div>
+                </div>
+
+                <div className="settings-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <div>
+                    <span className="settings-field-label" style={{ marginBottom: 2 }}>校徽图片（可选）</span>
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      支持 PNG / JPG / WEBP 格式；未上传时导出 PPT 不显示校徽。
                     </Text>
-                    <Space align="center" wrap>
-                      <Upload
-                        accept=".png,.jpg,.jpeg,.webp"
-                        showUploadList={false}
-                        customRequest={async ({ file, onSuccess, onError }) => {
-                          const formData = new FormData();
-                          formData.append("file", file as Blob);
-                          try {
-                            const res = await fetch("/api/upload-logo", { method: "POST", body: formData });
-                            const data = await res.json();
-                            if (data.logo_path) {
-                              setInstitution((prev) => ({ ...prev, logo_path: data.logo_path }));
-                              setLogoPreviewUrl(data.preview_url || null);
-                              msgApi.success(`已上传校徽：${data.filename}`);
-                              onSuccess?.(data);
-                            } else {
-                              onError?.(new Error(data.error || "Upload failed"));
-                            }
-                          } catch (err) {
-                            onError?.(err as Error);
+                  </div>
+                  <Space align="center" size={12} wrap>
+                    <Upload
+                      accept=".png,.jpg,.jpeg,.webp"
+                      showUploadList={false}
+                      customRequest={async ({ file, onSuccess, onError }) => {
+                        const formData = new FormData();
+                        formData.append("file", file as Blob);
+                        try {
+                          const res = await fetch("/api/upload-logo", { method: "POST", body: formData });
+                          const data = await res.json();
+                          if (data.logo_path) {
+                            setInstitution((prev) => ({ ...prev, logo_path: data.logo_path }));
+                            setLogoPreviewUrl(data.preview_url || null);
+                            msgApi.success(`已上传校徽：${data.filename}`);
+                            onSuccess?.(data);
+                          } else {
+                            onError?.(new Error(data.error || "Upload failed"));
                           }
+                        } catch (err) {
+                          onError?.(err as Error);
+                        }
+                      }}
+                    >
+                      <Button icon={<UploadOutlined />}>上传校徽图片</Button>
+                    </Upload>
+                    {institution.logo_path && (
+                      <Button
+                        onClick={() => {
+                          setInstitution((prev) => ({ ...prev, logo_path: "" }));
+                          setLogoPreviewUrl(null);
+                          msgApi.info("已清除校徽，导出 PPT 将不显示校徽");
                         }}
                       >
-                        <Button icon={<UploadOutlined />}>上传校徽图片</Button>
-                      </Upload>
-                      {institution.logo_path && (
-                        <Button
-                          size="small"
-                          onClick={() => {
-                            setInstitution((prev) => ({ ...prev, logo_path: "" }));
-                            setLogoPreviewUrl(null);
-                            msgApi.info("已清除校徽，导出 PPT 将不显示校徽");
-                          }}
-                        >
-                          清除校徽
-                        </Button>
-                      )}
-                      {logoPreviewUrl && (
-                        <img
-                          src={logoPreviewUrl}
-                          alt="校徽预览"
-                          style={{ height: 34, width: 34, objectFit: "contain", border: "1px solid #e2e8f0", borderRadius: 4, padding: 2 }}
-                        />
-                      )}
-                    </Space>
-                  </div>
-                </Space>
-              ),
-            },
-            {
-              key: "cas",
-              label: "中科院分区表",
-              children: (
-                <Space direction="vertical" style={{ width: "100%" }} size={14}>
-                  <Alert
-                    type="info"
-                    showIcon
-                    message={`当前已加载 ${journalTagsCount} 条期刊/ISSN 分区索引（内置常用中科院分区表）。`}
-                  />
+                        清除校徽
+                      </Button>
+                    )}
+                    {logoPreviewUrl && (
+                      <img
+                        src={logoPreviewUrl}
+                        alt="校徽预览"
+                        style={{
+                          height: 44,
+                          width: 44,
+                          objectFit: "contain",
+                          border: "1px solid #e2e8f0",
+                          borderRadius: 6,
+                          padding: 4,
+                          background: "#f8fafc",
+                        }}
+                      />
+                    )}
+                  </Space>
+                </div>
+              </div>
+            )}
+
+            {settingsTab === "cas" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+                <div>
+                  <Title level={5} style={{ margin: 0 }}>中科院分区表</Title>
                   <Text type="secondary" style={{ fontSize: 12.5 }}>
-                    可上传自定义 CSV 或 JSON 格式的中科院分区表（支持列名：<code>issn,journal,tags</code> 或中文 <code>期刊名称,ISSN,大类分区,Top</code>），上传后自动叠加到内置索引并立即生效。
+                    管理期刊分区与 Top 标识索引，用于文献地图与质量排序。
                   </Text>
-                  <Upload
-                    accept=".csv,.json"
-                    showUploadList={false}
-                    customRequest={async ({ file, onSuccess, onError }) => {
-                      const formData = new FormData();
-                      formData.append("file", file as Blob);
-                      try {
-                        const res = await fetch("/api/upload-journal-tags", { method: "POST", body: formData });
-                        const data = await res.json();
-                        if (res.ok && data.count !== undefined) {
-                          setJournalTagsCount(data.count);
-                          msgApi.success(`已加载自定义分区表：${data.filename}（共 ${data.count} 条索引）`);
-                          onSuccess?.(data);
-                        } else {
-                          msgApi.error(data.error || "上传失败");
-                          onError?.(new Error(data.error || "Upload failed"));
+                </div>
+
+                <Alert
+                  type="info"
+                  showIcon
+                  message={`当前已加载 ${journalTagsCount} 条期刊 / ISSN 分区索引（内置常用中科院分区表）。`}
+                />
+
+                <div className="settings-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                  <div>
+                    <span className="settings-field-label">导入自定义分区表</span>
+                    <Text type="secondary" style={{ fontSize: 12.5, lineHeight: 1.7, display: "block" }}>
+                      支持上传 CSV 或 JSON 格式文件（列名支持 <code>issn,journal,tags</code> 或中文{" "}
+                      <code>期刊名称,ISSN,大类分区,Top</code>）。上传后将自动叠加到内置索引并立即生效。
+                    </Text>
+                  </div>
+                  <div>
+                    <Upload
+                      accept=".csv,.json"
+                      showUploadList={false}
+                      customRequest={async ({ file, onSuccess, onError }) => {
+                        const formData = new FormData();
+                        formData.append("file", file as Blob);
+                        try {
+                          const res = await fetch("/api/upload-journal-tags", { method: "POST", body: formData });
+                          const data = await res.json();
+                          if (res.ok && data.count !== undefined) {
+                            setJournalTagsCount(data.count);
+                            msgApi.success(`已加载自定义分区表：${data.filename}（共 ${data.count} 条索引）`);
+                            onSuccess?.(data);
+                          } else {
+                            msgApi.error(data.error || "上传失败");
+                            onError?.(new Error(data.error || "Upload failed"));
+                          }
+                        } catch (err) {
+                          msgApi.error(String(err));
+                          onError?.(err as Error);
                         }
-                      } catch (err) {
-                        msgApi.error(String(err));
-                        onError?.(err as Error);
-                      }
-                    }}
-                  >
-                    <Button type="primary" icon={<UploadOutlined />}>
-                      上传中科院分区表（CSV / JSON）
-                    </Button>
-                  </Upload>
-                </Space>
-              ),
-            },
-            {
-              key: "about",
-              label: "版本与更新",
-              children: (
-                <Space direction="vertical" style={{ width: "100%" }} size={14}>
+                      }}
+                    >
+                      <Button type="primary" icon={<UploadOutlined />}>
+                        上传中科院分区表（CSV / JSON）
+                      </Button>
+                    </Upload>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {settingsTab === "about" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+                <div>
+                  <Title level={5} style={{ margin: 0 }}>版本与更新</Title>
+                  <Text type="secondary" style={{ fontSize: 12.5 }}>
+                    查看当前应用版本、下载最新安装包并自动完成重启升级。
+                  </Text>
+                </div>
+
+                <div
+                  className="settings-card"
+                  style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 16 }}
+                >
                   <div>
                     <Text type="secondary" style={{ fontSize: 12 }}>当前版本</Text>
-                    <div style={{ fontSize: 16, fontWeight: 600 }}>v{updateInfo?.current_version || "0.1.1"}</div>
+                    <div style={{ fontSize: 18, fontWeight: 700, color: "#0f172a", marginTop: 2 }}>
+                      v{updateInfo?.current_version || "0.1.7"}
+                    </div>
                   </div>
-                  {updateInfo?.has_update ? (
-                    <Space direction="vertical" style={{ width: "100%" }} size={10}>
-                      <Alert
-                        type="info"
-                        showIcon
-                        message={`发现新版本 ${updateInfo.latest_tag}${updateInfo.asset_name ? ` (${updateInfo.asset_name})` : ""}`}
-                        action={
-                          updateInfo.release_url && (
-                            <a href={updateInfo.release_url} target="_blank" rel="noreferrer">
-                              <Button size="small">Release 页面</Button>
-                            </a>
-                          )
-                        }
-                      />
-                      {updateInfo.download_url && !downloadedInstaller && (
-                        <Button
-                          type="primary"
-                          block
-                          icon={<DownloadOutlined />}
-                          loading={downloadingUpdate}
-                          onClick={handleDownloadUpdate}
-                        >
-                          自动下载最新版安装包
-                        </Button>
-                      )}
-                      {downloadedInstaller && (
-                        <Alert
-                          type="success"
-                          showIcon
-                          message={`已保存至：${downloadedInstaller.saved_path}，请重启以完成更新`}
-                          action={
-                            <Button type="primary" size="small" onClick={() => handleLaunchInstaller()}>
-                              立即重启更新
-                            </Button>
-                          }
-                        />
-                      )}
-                    </Space>
-                  ) : (
-                    <Alert type="success" showIcon message="当前已是最新版本" />
-                  )}
-                  <Button block loading={checkingUpdate} onClick={() => runUpdateCheck(false)}>
+                  <Button loading={checkingUpdate} onClick={() => runUpdateCheck(false)}>
                     检查远端新版本
                   </Button>
-                  <Text type="secondary" style={{ fontSize: 12 }}>
-                    开源协议：MIT + No Claude License（禁止 Anthropic / Claude 使用）
-                  </Text>
-                </Space>
-              ),
-            },
-          ]}
-        />
+                </div>
+
+                {updateInfo?.has_update ? (
+                  <div className="settings-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                    <Alert
+                      type="info"
+                      showIcon
+                      message={`发现新版本 ${updateInfo.latest_tag}${updateInfo.asset_name ? ` (${updateInfo.asset_name})` : ""}`}
+                      action={
+                        updateInfo.release_url && (
+                          <a href={updateInfo.release_url} target="_blank" rel="noreferrer">
+                            <Button size="small">Release 页面</Button>
+                          </a>
+                        )
+                      }
+                    />
+                    {updateInfo.download_url && !downloadedInstaller && (
+                      <Button
+                        type="primary"
+                        icon={<DownloadOutlined />}
+                        loading={downloadingUpdate}
+                        onClick={handleDownloadUpdate}
+                      >
+                        自动下载最新版安装包
+                      </Button>
+                    )}
+                    {downloadedInstaller && (
+                      <Alert
+                        type="success"
+                        showIcon
+                        message={`安装包已就绪：${downloadedInstaller.filename}`}
+                        description={`保存路径：${downloadedInstaller.saved_path}。点击右侧按钮将自动关闭程序、静默安装并重新打开软件；若手动关闭软件，下次重启时也会自动安装。`}
+                        action={
+                          <Button type="primary" size="small" onClick={() => handleLaunchInstaller()}>
+                            立即重启并自动安装
+                          </Button>
+                        }
+                      />
+                    )}
+                  </div>
+                ) : downloadedInstaller ? (
+                  <Alert
+                    type="success"
+                    showIcon
+                    message={`检测到待安装更新包：${downloadedInstaller.filename}`}
+                    description={`保存路径：${downloadedInstaller.saved_path}`}
+                    action={
+                      <Button type="primary" size="small" onClick={() => handleLaunchInstaller()}>
+                        立即重启并自动安装
+                      </Button>
+                    }
+                  />
+                ) : (
+                  <Alert type="success" showIcon message="当前已是最新版本" />
+                )}
+
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  开源协议：MIT + No Claude License（禁止 Anthropic / Claude 使用）
+                </Text>
+              </div>
+            )}
+          </div>
+        </div>
       </Drawer>
 
       {/* Optional PPTX Export Modal */}
@@ -1449,21 +1601,21 @@ export default function App() {
       </Modal>
 
       <Modal
-        title="新版本安装包已下载"
+        title="新版本安装包已就绪"
         open={restartPromptOpen}
         onCancel={() => setRestartPromptOpen(false)}
-        okText="立即重启更新"
-        cancelText="稍后手动安装"
+        okText="立即重启并自动安装"
+        cancelText="稍后重启安装"
         onOk={async () => {
           setRestartPromptOpen(false);
           await handleLaunchInstaller(downloadedInstaller?.saved_path);
         }}
       >
-        <Space direction="vertical" size={6}>
+        <Space direction="vertical" size={8}>
           <Text>安装包已保存至：</Text>
           <Text code copyable>{downloadedInstaller?.saved_path}</Text>
           <Text type="secondary" style={{ fontSize: 12.5 }}>
-            点击“立即重启更新”将自动关闭当前程序并启动安装向导。
+            点击「立即重启并自动安装」将自动关闭当前程序、静默完成更新并重新打开软件；若选择「稍后重启安装」，下次重启软件时也会自动完成安装。
           </Text>
         </Space>
       </Modal>

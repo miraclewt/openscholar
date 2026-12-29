@@ -14,6 +14,11 @@ import httpx
 import uvicorn
 
 from openscholar_mcp.studio.app import app
+from openscholar_mcp.studio.updater import (
+    launch_installer_detached,
+    load_pending_update,
+    mark_pending_update_attempted,
+)
 
 
 def _ensure_std_streams() -> None:
@@ -49,6 +54,26 @@ def _wait_for_server(url: str, timeout: float = 12.0) -> None:
 def launch_desktop() -> None:
     """Start the ASGI backend in a background thread and open the desktop window."""
     _ensure_std_streams()
+    os.environ["OPENSCHOLAR_DESKTOP"] = "1"
+
+    pending = load_pending_update()
+    if (
+        getattr(sys, "frozen", False)
+        and pending
+        and pending.get("auto_install_on_restart")
+        and not pending.get("attempted")
+    ):
+        try:
+            mark_pending_update_attempted()
+            launch_installer_detached(
+                Path(pending["saved_path"]),
+                current_pid=os.getpid(),
+                current_exe=sys.executable,
+            )
+            return
+        except Exception:  # noqa: BLE001
+            pass
+
     host = "127.0.0.1"
     port = _find_free_port(host=host, preferred=8765)
     url = f"http://{host}:{port}"

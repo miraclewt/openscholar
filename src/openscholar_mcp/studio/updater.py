@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 import re
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -11,9 +16,12 @@ from urllib.parse import urlparse
 import httpx
 
 from openscholar_mcp import __version__
+from openscholar_mcp.config import get_settings
 
 DEFAULT_REPO_SLUG = "miraclewt/openscholar"
+APP_UNINSTALL_ID = "{7A9B4C2D-6E1F-4F2A-8B3D-9E5C1A2B3C4D}"
 _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
+_VERSION_IN_NAME_RE = re.compile(r"(\d+\.\d+\.\d+)")
 
 
 def parse_semver(tag: str) -> tuple[int, int, int] | None:
@@ -259,3 +267,259 @@ async def download_latest_installer(
     finally:
         if owns_client:
             await client.aclose()
+
+
+def extract_version_from_filename(filename: str) -> str | None:
+    """Extract a semver string like '0.1.8' from an installer filename."""
+    m = _VERSION_IN_NAME_RE.search(filename or "")
+    return m.group(1) if m else None
+
+
+def pending_update_path(cache_dir: Path | None = None) -> Path:
+    base = (cache_dir or get_settings().cache_dir).resolve()
+    return base / "pending_update.json"
+
+
+def save_pending_update(
+    saved_path: str,
+    version: str | None = None,
+    filename: str | None = None,
+    size_bytes: int | None = None,
+    auto_install_on_restart: bool = True,
+    cache_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Persist a downloaded installer record so restart can automatically install it."""
+    target = Path(saved_path).resolve()
+    resolved_ver = (version or extract_version_from_filename(target.name) or "").strip() or None
+    payload: dict[str, Any] = {
+        "saved_path": str(target),
+        "filename": filename or target.name,
+        "version": resolved_ver,
+        "size_bytes": size_bytes,
+        "auto_install_on_restart": bool(auto_install_on_restart),
+        "attempted": False,
+    }
+    state_file = pending_update_path(cache_dir)
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = state_file.with_suffix(".json.tmp")
+    tmp_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp_file, state_file)
+    return payload
+
+
+def clear_pending_update(cache_dir: Path | None = None) -> None:
+    with contextlib.suppress(Exception):
+        pending_update_path(cache_dir).unlink(missing_ok=True)
+
+
+def load_pending_update(
+    cache_dir: Path | None = None,
+    current_version: str = __version__,
+) -> dict[str, Any] | None:
+    """Load pending update metadata; clean up if missing, invalid, or already installed."""
+    state_file = pending_update_path(cache_dir)
+    if not state_file.is_file():
+        return None
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        clear_pending_update(cache_dir)
+        return None
+    if not isinstance(data, dict):
+        clear_pending_update(cache_dir)
+        return None
+
+    raw_path = str(data.get("saved_path") or "").strip()
+    if not raw_path:
+        clear_pending_update(cache_dir)
+        return None
+    target = Path(raw_path).resolve()
+    if not target.is_file() or target.suffix.lower() != ".exe":
+        clear_pending_update(cache_dir)
+        return None
+
+    ver = str(data.get("version") or extract_version_from_filename(target.name) or "").strip()
+    cur_tuple = parse_semver(current_version)
+    ver_tuple = parse_semver(ver) if ver else None
+    if cur_tuple is not None and ver_tuple is not None and ver_tuple <= cur_tuple:
+        clear_pending_update(cache_dir)
+        return None
+
+    data["saved_path"] = str(target)
+    if ver and not data.get("version"):
+        data["version"] = ver
+    return data
+
+
+def mark_pending_update_attempted(cache_dir: Path | None = None) -> None:
+    """Mark pending update as attempted so a failed/cancelled install never loops on restart."""
+    state_file = pending_update_path(cache_dir)
+    if not state_file.is_file():
+        return
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data["attempted"] = True
+            data["auto_install_on_restart"] = False
+            tmp_file = state_file.with_suffix(".json.tmp")
+            tmp_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_file, state_file)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _ps_single_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _clean_subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for key in list(env.keys()):
+        if key.startswith(("_MEI", "_PYI_")) or key in ("PYTHONHOME", "PYTHONPATH", "PYTHONEXECUTABLE"):
+            env.pop(key, None)
+    return env
+
+
+def build_windows_updater_script(
+    installer_path: Path,
+    current_pid: int,
+    current_exe: str,
+    app_id: str = APP_UNINSTALL_ID,
+) -> str:
+    """Build a PowerShell script that waits for app exit, silently installs, and relaunches."""
+    is_setup = "setup" in installer_path.name.lower()
+    return f"""$ErrorActionPreference = 'SilentlyContinue'
+$installerPath = {_ps_single_quote(str(installer_path))}
+$currentPid = {int(current_pid)}
+$currentExe = {_ps_single_quote(str(current_exe or ""))}
+$isSetup = {'$true' if is_setup else '$false'}
+$appId = {_ps_single_quote(app_id)}
+
+try {{
+    for ($i = 0; $i -lt 24; $i++) {{
+        $alivePid = Get-Process -Id $currentPid -ErrorAction SilentlyContinue
+        $aliveApp = Get-Process -Name 'OpenScholarStudio' -ErrorAction SilentlyContinue
+        if (-not $alivePid -and -not $aliveApp) {{ break }}
+        Start-Sleep -Milliseconds 250
+    }}
+    $stillRunning = Get-Process -Name 'OpenScholarStudio' -ErrorAction SilentlyContinue
+    if ($stillRunning) {{
+        $stillRunning | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 500
+    }}
+
+    if (-not (Test-Path -LiteralPath $installerPath)) {{ exit 1 }}
+    Unblock-File -LiteralPath $installerPath -ErrorAction SilentlyContinue
+
+    if ($isSetup) {{
+        $proc = Start-Process -FilePath $installerPath -ArgumentList @('/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
+        Start-Sleep -Milliseconds 400
+        $targetExe = $null
+        $regPaths = @(
+            "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${{appId}}_is1",
+            "HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${{appId}}_is1",
+            "HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${{appId}}_is1"
+        )
+        foreach ($rp in $regPaths) {{
+            if (Test-Path $rp) {{
+                $props = Get-ItemProperty -Path $rp -ErrorAction SilentlyContinue
+                $loc = $props.InstallLocation
+                if (-not $loc) {{ $loc = $props.'Inno Setup: App Path' }}
+                if ($loc) {{
+                    $cand = Join-Path $loc 'OpenScholarStudio.exe'
+                    if (Test-Path -LiteralPath $cand) {{ $targetExe = $cand; break }}
+                }}
+            }}
+        }}
+        if (-not $targetExe) {{
+            $fallbacks = @()
+            if ($env:LOCALAPPDATA) {{ $fallbacks += (Join-Path $env:LOCALAPPDATA 'Programs\\OpenScholar Studio\\OpenScholarStudio.exe') }}
+            if ($env:ProgramFiles) {{ $fallbacks += (Join-Path $env:ProgramFiles 'OpenScholar Studio\\OpenScholarStudio.exe') }}
+            $pf86 = ${{env:ProgramFiles(x86)}}
+            if ($pf86) {{ $fallbacks += (Join-Path $pf86 'OpenScholar Studio\\OpenScholarStudio.exe') }}
+            foreach ($fb in $fallbacks) {{
+                if ($fb -and (Test-Path -LiteralPath $fb)) {{ $targetExe = $fb; break }}
+            }}
+        }}
+        if (-not $targetExe -and $currentExe -and ($currentExe -like '*OpenScholarStudio.exe') -and (Test-Path -LiteralPath $currentExe)) {{
+            $targetExe = $currentExe
+        }}
+        if ($targetExe -and $proc -and $proc.ExitCode -eq 0) {{
+            Start-Process -FilePath $targetExe -WorkingDirectory (Split-Path -Parent $targetExe)
+        }}
+    }} else {{
+        $targetExe = $installerPath
+        if ($currentExe -and ($currentExe -like '*OpenScholarStudio.exe') -and ($currentExe -ne $installerPath)) {{
+            Copy-Item -LiteralPath $installerPath -Destination $currentExe -Force -ErrorAction Stop
+            $targetExe = $currentExe
+        }}
+        if (Test-Path -LiteralPath $targetExe) {{
+            Start-Process -FilePath $targetExe -WorkingDirectory (Split-Path -Parent $targetExe)
+        }}
+    }}
+}} finally {{
+    Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+}}
+"""
+
+
+def launch_installer_detached(
+    installer_path: Path,
+    current_pid: int | None = None,
+    current_exe: str | None = None,
+) -> None:
+    """Spawn a detached helper that waits for exit, silently runs the installer, and relaunches."""
+    target = Path(installer_path).resolve()
+    if not target.is_file() or target.suffix.lower() != ".exe":
+        raise ValueError("非法的安装包路径")
+
+    if os.name != "nt":
+        subprocess.Popen([str(target)], close_fds=True)
+        return
+
+    pid = current_pid if current_pid is not None else os.getpid()
+    exe = current_exe if current_exe is not None else sys.executable
+    script_text = build_windows_updater_script(target, current_pid=pid, current_exe=exe)
+
+    fd, raw_script = tempfile.mkstemp(prefix="openscholar_update_", suffix=".ps1")
+    os.close(fd)
+    script_path = Path(raw_script)
+    script_path.write_text(script_text, encoding="utf-8-sig")
+
+    powershell_exe = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    ps_cmd = str(powershell_exe) if powershell_exe.is_file() else "powershell.exe"
+    args = [
+        ps_cmd,
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        str(script_path),
+    ]
+
+    base_flags = (
+        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    )
+    breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+    env = _clean_subprocess_env()
+
+    for flags in (base_flags | breakaway, base_flags):
+        try:
+            subprocess.Popen(
+                args,
+                cwd=str(target.parent),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=flags,
+            )
+            return
+        except OSError:
+            continue
+    raise RuntimeError("无法启动独立的自动更新进程")

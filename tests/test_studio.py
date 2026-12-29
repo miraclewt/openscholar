@@ -397,3 +397,91 @@ def test_save_pptx_to_custom_path(tmp_path: Path) -> None:
         assert saved.read_bytes() == b"PK\x03\x04dummy-pptx"
     finally:
         src.unlink(missing_ok=True)
+
+
+def test_pending_update_lifecycle_and_windows_script(tmp_path: Path) -> None:
+    from openscholar_mcp.studio.updater import (
+        build_windows_updater_script,
+        load_pending_update,
+        mark_pending_update_attempted,
+        save_pending_update,
+    )
+
+    installer = tmp_path / "OpenScholarStudio-Setup-0.2.0.exe"
+    installer.write_bytes(b"MZ" + b"\x00" * 2048)
+
+    saved = save_pending_update(
+        saved_path=str(installer),
+        version="0.2.0",
+        filename=installer.name,
+        size_bytes=2050,
+        cache_dir=tmp_path,
+    )
+    assert saved["auto_install_on_restart"] is True
+    assert saved["attempted"] is False
+
+    loaded = load_pending_update(cache_dir=tmp_path, current_version="0.1.7")
+    assert loaded is not None
+    assert loaded["version"] == "0.2.0"
+    assert loaded["saved_path"] == str(installer.resolve())
+
+    mark_pending_update_attempted(cache_dir=tmp_path)
+    loaded_after = load_pending_update(cache_dir=tmp_path, current_version="0.1.7")
+    assert loaded_after is not None
+    assert loaded_after["attempted"] is True
+    assert loaded_after["auto_install_on_restart"] is False
+
+    # Once upgraded to >= pending version, pending_update.json is cleaned up
+    assert load_pending_update(cache_dir=tmp_path, current_version="0.2.0") is None
+    assert not (tmp_path / "pending_update.json").exists()
+
+    # Script generation handles spaces/quotes and silent install + relaunch
+    quoted_installer = tmp_path / "O'Brien" / "OpenScholarStudio-Setup-0.2.0.exe"
+    script = build_windows_updater_script(
+        quoted_installer,
+        current_pid=4321,
+        current_exe=r"C:\Program Files\OpenScholar Studio\OpenScholarStudio.exe",
+    )
+    assert "O''Brien" in script
+    assert "'/SILENT'" in script
+    assert "'/SUPPRESSMSGBOXES'" in script
+    assert "'/NORESTART'" in script
+    assert "Unblock-File" in script
+    assert "$proc.ExitCode -eq 0" in script
+
+
+def test_api_pending_and_launch_installer_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from openscholar_mcp.studio import app as studio_app
+    from openscholar_mcp.studio.updater import save_pending_update
+
+    monkeypatch.setenv("OPENSCHOLAR_CACHE_DIR", str(tmp_path))
+    dl_dir = tmp_path / "Downloads"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    installer = dl_dir / "OpenScholarStudio-Setup-9.9.9.exe"
+    installer.write_bytes(b"MZ" + b"\x00" * 2048)
+
+    save_pending_update(
+        saved_path=str(installer),
+        version="9.9.9",
+        filename=installer.name,
+        size_bytes=2050,
+        cache_dir=tmp_path,
+    )
+
+    launched_calls: list[Path] = []
+    monkeypatch.setattr(studio_app, "default_update_download_dir", lambda: dl_dir)
+    monkeypatch.setattr(
+        studio_app,
+        "launch_installer_detached",
+        lambda target, **_kw: launched_calls.append(Path(target)),
+    )
+
+    client = TestClient(app)
+    r_pending = client.get("/api/pending-update")
+    assert r_pending.status_code == 200
+    assert r_pending.json()["pending"]["saved_path"] == str(installer.resolve())
+
+    r_launch = client.post("/api/launch-installer", json={})
+    assert r_launch.status_code == 200
+    assert r_launch.json()["ok"] is True
+    assert launched_calls == [installer.resolve()]

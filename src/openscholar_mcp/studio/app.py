@@ -6,7 +6,6 @@ import argparse
 import json
 import os
 import shutil
-import subprocess
 import sys
 import threading
 import webbrowser
@@ -42,6 +41,11 @@ from openscholar_mcp.studio.updater import (
     check_for_updates,
     default_update_download_dir,
     download_latest_installer,
+    extract_version_from_filename,
+    launch_installer_detached,
+    load_pending_update,
+    mark_pending_update_attempted,
+    save_pending_update,
 )
 
 _run_store: ResearchRunStore | None = None
@@ -569,7 +573,14 @@ async def upload_journal_tags(request: Request) -> JSONResponse:
 
 async def api_check_update(_request: Request) -> JSONResponse:
     res = await check_for_updates(current_version=__version__)
+    pending = load_pending_update(current_version=__version__)
+    if pending:
+        res["pending_update"] = pending
     return JSONResponse(res)
+
+
+async def api_pending_update(_request: Request) -> JSONResponse:
+    return JSONResponse({"pending": load_pending_update(current_version=__version__)})
 
 
 async def api_download_update(request: Request) -> JSONResponse:
@@ -577,11 +588,13 @@ async def api_download_update(request: Request) -> JSONResponse:
     dl_url = (body.get("download_url") or "").strip()
     filename = (body.get("asset_name") or body.get("filename") or "").strip() or None
     expected_size = body.get("asset_size")
+    latest_version = (body.get("latest_version") or "").strip() or None
     if not dl_url:
         latest = await check_for_updates(current_version=__version__)
         dl_url = str(latest.get("download_url") or "")
         filename = filename or latest.get("asset_name")
         expected_size = expected_size or latest.get("asset_size")
+        latest_version = latest_version or latest.get("latest_version") or latest.get("latest_tag")
     if not dl_url:
         return JSONResponse({"error": "当前 Release 暂未附带 .exe 安装包，请前往 GitHub Releases 下载"}, status_code=400)
     try:
@@ -590,6 +603,16 @@ async def api_download_update(request: Request) -> JSONResponse:
             filename=filename,
             expected_size=int(expected_size) if expected_size else None,
         )
+        ver = (latest_version or "").lstrip("vV") or extract_version_from_filename(res["filename"])
+        save_pending_update(
+            saved_path=res["saved_path"],
+            version=ver,
+            filename=res["filename"],
+            size_bytes=res["size_bytes"],
+            auto_install_on_restart=True,
+        )
+        if ver:
+            res["version"] = ver
         return JSONResponse(res)
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"error": str(exc)}, status_code=400)
@@ -599,18 +622,24 @@ async def api_launch_installer(request: Request) -> JSONResponse:
     body = await request.json()
     raw_path = (body.get("saved_path") or "").strip()
     if not raw_path:
+        pending = load_pending_update(current_version=__version__)
+        raw_path = str(pending.get("saved_path") or "") if pending else ""
+    if not raw_path:
         return JSONResponse({"error": "缺少安装包路径"}, status_code=400)
     target = Path(raw_path).resolve()
     allowed_dir = default_update_download_dir().resolve()
     if not target.is_file() or target.parent != allowed_dir or target.suffix.lower() != ".exe":
         return JSONResponse({"error": "非法的安装包路径"}, status_code=400)
     try:
-        if os.name == "nt" and hasattr(os, "startfile"):
-            os.startfile(str(target))  # noqa: S606
-        else:
-            subprocess.Popen([str(target)], close_fds=True)
-        if getattr(sys, "frozen", False):
-            threading.Timer(0.6, lambda: os._exit(0)).start()
+        mark_pending_update_attempted()
+        launch_installer_detached(
+            target,
+            current_pid=os.getpid(),
+            current_exe=sys.executable,
+        )
+        is_desktop = getattr(sys, "frozen", False) or os.environ.get("OPENSCHOLAR_DESKTOP") == "1"
+        if is_desktop and "PYTEST_CURRENT_TEST" not in os.environ:
+            threading.Timer(0.5, lambda: os._exit(0)).start()
         return JSONResponse({"ok": True, "launched": str(target), "restarting": True})
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"error": f"启动安装程序失败: {exc}"}, status_code=400)
@@ -660,6 +689,7 @@ def create_app() -> Starlette:
         Route("/api/settings", api_get_settings, methods=["GET"]),
         Route("/api/settings", api_save_settings, methods=["POST"]),
         Route("/api/check-update", api_check_update, methods=["GET"]),
+        Route("/api/pending-update", api_pending_update, methods=["GET"]),
         Route("/api/download-update", api_download_update, methods=["POST"]),
         Route("/api/launch-installer", api_launch_installer, methods=["POST"]),
         Route("/api/test-llm", test_llm, methods=["POST"]),
